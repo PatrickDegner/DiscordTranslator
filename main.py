@@ -18,6 +18,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("discord_translator")
 PRESERVED_TOKEN_PATTERN = re.compile(r"<a?:[A-Za-z0-9_]+:\d+>|https?://[^\s<>]+")
+REPEATED_WORD_PATTERN = re.compile(r"\b([\w']+)(?:\s+\1){4,}\b", re.IGNORECASE)
 
 
 class TranslationClient(Protocol):
@@ -36,8 +37,8 @@ class TranslationRoute:
 class MessageCopy:
     message_id: int
     channel_id: int
-    position: int
     is_origin: bool
+    is_reply: bool = False
 
 
 class MessageStore:
@@ -55,6 +56,7 @@ class MessageStore:
                 channel_id INTEGER NOT NULL,
                 position INTEGER NOT NULL,
                 is_origin INTEGER NOT NULL DEFAULT 0,
+                is_reply INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (group_id, position)
             );
             CREATE TABLE IF NOT EXISTS reaction_users (
@@ -66,6 +68,14 @@ class MessageStore:
             );
             """
         )
+        columns = {
+            row[1]
+            for row in self.connection.execute("PRAGMA table_info(message_copies)")
+        }
+        if "is_reply" not in columns:
+            self.connection.execute(
+                "ALTER TABLE message_copies ADD COLUMN is_reply INTEGER NOT NULL DEFAULT 0"
+            )
         self.connection.commit()
 
     def create_group(self, message_id: int, channel_id: int) -> int:
@@ -82,7 +92,14 @@ class MessageStore:
         self.connection.commit()
         return group_id
 
-    def add_copy(self, group_id: int, message_id: int, channel_id: int) -> None:
+    def add_copy(
+        self,
+        group_id: int,
+        message_id: int,
+        channel_id: int,
+        *,
+        is_reply: bool = False,
+    ) -> None:
         position = self.connection.execute(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM message_copies WHERE group_id = ?",
             (group_id,),
@@ -90,10 +107,10 @@ class MessageStore:
         self.connection.execute(
             """
             INSERT OR IGNORE INTO message_copies
-                (group_id, message_id, channel_id, position, is_origin)
-            VALUES (?, ?, ?, ?, 0)
+                (group_id, message_id, channel_id, position, is_origin, is_reply)
+            VALUES (?, ?, ?, ?, 0, ?)
             """,
-            (group_id, message_id, channel_id, position),
+            (group_id, message_id, channel_id, position, int(is_reply)),
         )
         self.connection.commit()
 
@@ -111,15 +128,28 @@ class MessageStore:
         group_id = int(row[0])
         rows = self.connection.execute(
             """
-            SELECT message_id, channel_id, position, is_origin
+            SELECT message_id, channel_id, position, is_origin, is_reply
             FROM message_copies WHERE group_id = ? ORDER BY position
             """,
             (group_id,),
         ).fetchall()
         return group_id, [
-            MessageCopy(int(mid), int(cid), int(pos), bool(origin))
-            for mid, cid, pos, origin in rows
+            MessageCopy(int(mid), int(cid), bool(origin), bool(is_reply))
+            for mid, cid, _, origin, is_reply in rows
         ]
+
+    def copy_in_channel(
+        self,
+        message_id: int,
+        channel_id: int,
+    ) -> MessageCopy | None:
+        group = self.group_for_message(message_id)
+        if group is None:
+            return None
+        return next(
+            (copy for copy in group[1] if copy.channel_id == channel_id),
+            None,
+        )
 
     def forget_group(self, group_id: int) -> None:
         self.connection.execute("DELETE FROM message_groups WHERE id = ?", (group_id,))
@@ -306,16 +336,26 @@ def translate_preserving_tokens(
     text: str,
     translate: Callable[[str], str],
 ) -> str:
+    def translate_prose(prose: str) -> str:
+        translated = translate(prose)
+        if REPEATED_WORD_PATTERN.search(translated):
+            logger.warning(
+                "Ignoring excessively repetitive translation output; "
+                "keeping the original text."
+            )
+            return prose
+        return translated
+
     translated_parts: list[str] = []
     start = 0
     for match in PRESERVED_TOKEN_PATTERN.finditer(text):
         prose = text[start:match.start()]
-        translated_parts.append(translate(prose) if prose.strip() else prose)
+        translated_parts.append(translate_prose(prose) if prose.strip() else prose)
         translated_parts.append(match.group())
         start = match.end()
 
     prose = text[start:]
-    translated_parts.append(translate(prose) if prose.strip() else prose)
+    translated_parts.append(translate_prose(prose) if prose.strip() else prose)
     return "".join(translated_parts)
 
 
@@ -435,6 +475,16 @@ class ChannelTranslator:
         chunks[0] = prefix + chunks[0]
         return chunks
 
+    @staticmethod
+    def format_webhook_chunks(text: str, reply_quote: str | None = None) -> list[str]:
+        prefix = f"{reply_quote}\n" if reply_quote else ""
+        chunks = split_message(text, max(1, 2000 - len(prefix)))
+        if not chunks and prefix:
+            chunks = [""]
+        if chunks and prefix:
+            chunks[0] = prefix + chunks[0]
+        return chunks
+
     async def resolve_channel(self, channel_id: int) -> discord.TextChannel | None:
         channel = self.client.get_channel(channel_id)
         if channel is not None:
@@ -514,11 +564,13 @@ class ChannelTranslator:
         translated_text: str,
         files: list[discord.File],
         group_id: int,
-    ) -> list[int]:
+        *,
+        reply_quote: str | None = None,
+    ) -> None:
         webhook = await self.get_translation_webhook(target_channel, create=True)
         chunks = (
-            split_message(translated_text)
-            if webhook is not None and translated_text
+            self.format_webhook_chunks(translated_text, reply_quote)
+            if webhook is not None
             else self.format_chunks(author.display_name, translated_text)
         )
         if not chunks and files:
@@ -528,11 +580,10 @@ class ChannelTranslator:
                 else [f"**{discord.utils.escape_markdown(author.display_name)}**"]
             )
         if not chunks and not files:
-            return []
+            return
 
         file_batches = [files[index:index + 10] for index in range(0, len(files), 10)]
         batch_count = max(len(chunks), len(file_batches), 1)
-        message_ids = []
 
         for index in range(batch_count):
             content = chunks[index] if index < len(chunks) else ""
@@ -565,9 +616,12 @@ class ChannelTranslator:
                     target_channel.id,
                 )
                 break
-            message_ids.append(sent_message.id)
-            self.store.add_copy(group_id, sent_message.id, target_channel.id)
-        return message_ids
+            self.store.add_copy(
+                group_id,
+                sent_message.id,
+                target_channel.id,
+                is_reply=reply_quote is not None and index == 0,
+            )
 
     async def translate_for_route(
         self,
@@ -592,6 +646,8 @@ class ChannelTranslator:
         message: discord.Message,
         route: TranslationRoute,
         group_id: int,
+        *,
+        reply_quote: str | None = None,
     ) -> None:
         translated = await self.translate_for_route(message, route)
         files = await self.message_files(message)
@@ -607,6 +663,38 @@ class ChannelTranslator:
             translated,
             files,
             group_id,
+            reply_quote=reply_quote,
+        )
+
+    async def resolve_reply_quote(
+        self,
+        message: discord.Message,
+    ) -> str | None:
+        reference = message.reference
+        if reference is None or reference.message_id is None:
+            return None
+
+        parent_message = getattr(reference, "resolved", None)
+        if parent_message is None:
+            try:
+                parent_message = await message.channel.fetch_message(reference.message_id)
+            except discord.NotFound:
+                return None
+            except discord.HTTPException:
+                logger.exception(
+                    "Could not fetch replied-to message %s from channel %s.",
+                    reference.message_id,
+                    message.channel.id,
+                )
+                return None
+
+        author_name = discord.utils.escape_markdown(parent_message.author.display_name)
+        excerpt = parent_message.content.strip() or "[attachment]"
+        excerpt = excerpt[:300]
+        quoted_lines = excerpt.splitlines() or [""]
+        return "\n".join(
+            [f"> **{author_name}:** {quoted_lines[0]}"]
+            + [f"> {line}" for line in quoted_lines[1:]]
         )
 
     async def on_message(self, message: discord.Message) -> None:
@@ -619,9 +707,15 @@ class ChannelTranslator:
             return
 
         group_id = self.store.create_group(message.id, message.channel.id)
+        reply_quote = await self.resolve_reply_quote(message)
         for target_route in source_routes:
             try:
-                await self.send_to_route(message, target_route, group_id)
+                await self.send_to_route(
+                    message,
+                    target_route,
+                    group_id,
+                    reply_quote=reply_quote,
+                )
             except RuntimeError:
                 logger.exception(
                     "Translation failed for message %s to channel %s.",
@@ -684,6 +778,12 @@ class ChannelTranslator:
                 if copy.channel_id == target_route.target_channel_id
                 and not copy.is_origin
             ]
+            is_reply = any(copy.is_reply for copy in targets)
+            reply_quote = (
+                await self.resolve_reply_quote(edited_message)
+                if is_reply
+                else None
+            )
             translated = await self.translate_for_route(edited_message, target_route)
             files = await self.message_files(edited_message)
             target_channel = await self.resolve_channel(target_route.target_channel_id)
@@ -691,8 +791,8 @@ class ChannelTranslator:
                 continue
             webhook = await self.get_translation_webhook(target_channel)
             chunks = (
-                split_message(translated)
-                if webhook is not None and translated
+                self.format_webhook_chunks(translated, reply_quote)
+                if webhook is not None
                 else self.format_chunks(edited_message.author.display_name, translated)
             )
             if not chunks and files:

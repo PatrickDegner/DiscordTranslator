@@ -84,11 +84,12 @@ ignored.
 In the Discord Developer Portal, enable **Message Content Intent** for the bot.
 Invite it to the server with permission to view and read history in each
 configured channel, send messages in each destination channel, and add
-reactions. **Manage Webhooks** lets the bot post with the original sender's
-name and avatar; without it, translations are posted as the bot with the
-sender's name in the message. Manage Messages is only needed if the bot must
-delete an original user message when a translated copy is deleted. Keep `.env`
-private.
+reactions. **Manage Webhooks** lets the bot post ordinary translations with
+the original sender's name and avatar. Replies use the same webhook identity
+and include a quoted excerpt of the replied-to message; Discord webhooks cannot
+create a native reply bar.
+Manage Messages is only needed if the bot must delete an original user message
+when a translated copy is deleted. Keep `.env` private.
 
 ## Install translation models
 
@@ -131,6 +132,9 @@ generate their previews; the bot avoids reposting embed image and thumbnail
 URLs separately. Embed-only media without a source link or attachment forwards
 one image URL. Custom Discord emoji codes and URLs are preserved while
 surrounding text is translated.
+Replies include a quoted excerpt of the referenced message, and the translated
+reply is posted under the person who wrote it. The quote is plain message text,
+not a native Discord reply bar.
 Reactions are mirrored, and edits and deletions propagate to copies made by
 this bot. Deleting any tracked copy removes the rest of its message group;
 deleting an original user message from another channel requires Manage Messages

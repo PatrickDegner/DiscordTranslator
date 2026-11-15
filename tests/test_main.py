@@ -161,6 +161,22 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(translated, f"ПРИВЕТ {emote} {url} МИР")
         self.assertEqual(calls, ["привет ", " мир"])
 
+    def test_translation_discards_pathologically_repeated_model_output(self) -> None:
+        repeated_output = " ".join(["hi"] * 100)
+
+        with self.assertLogs("discord_translator", level="WARNING"):
+            translated = translate_preserving_tokens("hi", lambda _: repeated_output)
+
+        self.assertEqual(translated, "hi")
+
+    def test_translation_keeps_normal_repeated_words(self) -> None:
+        translated = translate_preserving_tokens(
+            "very very nice",
+            lambda _: "very very nice",
+        )
+
+        self.assertEqual(translated, "very very nice")
+
     def test_validate_translation_route_accepts_installed_route(self) -> None:
         with patch("main.translation_path", return_value=["en", "ru"]):
             validate_translation_route("en", "ru")
@@ -208,6 +224,7 @@ class FakeMessage:
         self.id = message_id
         self.channel = channel
         self.content = content
+        self.reference: SimpleNamespace | None = None
         self.author = author or SimpleNamespace(bot=True, display_name="Translator")
         self.attachments = attachments or []
         self.embeds = embeds or []
@@ -308,6 +325,7 @@ def make_source_message(
     content: str = "Hello",
     attachments: list[object] | None = None,
     embeds: list[object] | None = None,
+    reference: SimpleNamespace | None = None,
 ) -> FakeMessage:
     author = SimpleNamespace(
         bot=False,
@@ -322,6 +340,7 @@ def make_source_message(
         attachments=attachments,
         embeds=embeds,
     )
+    message.reference = reference
     channel.messages[message_id] = message
     return message
 
@@ -375,6 +394,60 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(client.channels[10].sent[0].content, "de>en:Hallo")
         self.assertEqual(client.channels[20].sent[0].content, "de>ru:Hallo")
+
+    async def test_reply_uses_reply_author_webhook_and_quotes_parent(self) -> None:
+        translator, client, store = self.make_translator(
+            channels=[(10, "en"), (20, "ru")],
+        )
+        parent = make_source_message(client.channels[10], message_id=100, content="Parent")
+        await translator.on_message(parent)
+
+        reply = make_source_message(
+            client.channels[10],
+            message_id=101,
+            content="A reply",
+            reference=SimpleNamespace(message_id=parent.id, resolved=parent),
+        )
+        reply.author.display_name = "Acaer"
+        await translator.on_message(reply)
+
+        translated_reply = client.channels[20].sent[1]
+        self.assertEqual(
+            translated_reply.content,
+            "> **Tester:** Parent\nen>ru:A reply",
+        )
+        self.assertEqual(translated_reply.send_kwargs["username"], "Acaer")
+        self.assertNotIn("reference", translated_reply.send_kwargs)
+        group = store.group_for_message(reply.id)
+        self.assertIsNotNone(group)
+        self.assertTrue(group[1][1].is_reply)
+
+    async def test_edit_preserves_reply_author_and_parent_quote(self) -> None:
+        translator, client, _ = self.make_translator(
+            channels=[(10, "en"), (20, "ru")],
+        )
+        parent = make_source_message(client.channels[10], message_id=110, content="Parent")
+        await translator.on_message(parent)
+        reply = make_source_message(
+            client.channels[10],
+            message_id=111,
+            content="Before",
+            reference=SimpleNamespace(message_id=parent.id, resolved=parent),
+        )
+        reply.author.display_name = "Acaer"
+        await translator.on_message(reply)
+        translated_reply = client.channels[20].sent[1]
+
+        reply.content = "After"
+        await translator.on_raw_message_edit(
+            SimpleNamespace(message_id=reply.id, channel_id=reply.channel.id)
+        )
+
+        self.assertEqual(
+            translated_reply.content,
+            "> **Tester:** Parent\nen>ru:After",
+        )
+        self.assertEqual(translated_reply.send_kwargs["username"], "Acaer")
 
     async def test_ignores_bot_other_channel_and_empty_messages(self) -> None:
         translator, client, _ = self.make_translator()
