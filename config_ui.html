@@ -20,6 +20,9 @@
     button:disabled { opacity: .55; cursor: not-allowed; }
     .channel { padding-bottom: .6rem; border-bottom: 1px solid #343d55; }
     .remove-channel { grid-column: 1 / -1; justify-self: end; margin: 0; }
+    .access-user-row { display: grid; grid-template-columns: minmax(10rem, 1fr) minmax(8rem, 1.5fr) auto auto; gap: .5rem; align-items: center; margin: .6rem 0; }
+    .access-user-row span { overflow-wrap: anywhere; }
+    .access-user-row input { margin: 0; }
     .language-picker { position: relative; }
     .language-picker input[role="combobox"] { padding-right: 2.5rem; }
     .language-toggle { position: absolute; right: .1rem; top: .1rem; margin: 0; padding: .6rem; background: transparent; }
@@ -29,8 +32,10 @@
     .language-option { padding: .5rem; cursor: pointer; border-radius: 4px; }
     .language-option:hover, .language-option.active { background: #39435c; }
     #status { white-space: pre-wrap; min-height: 1.5em; }
+    #access-user-status { min-height: 1.5em; }
     .error { color: #ff9a9a; } .success { color: #9ce0b1; }
-    @media (max-width: 550px) { .row { grid-template-columns: 1fr; gap: 0; } }
+    @media (max-width: 650px) { .access-user-row { grid-template-columns: 1fr 1fr; } }
+    @media (max-width: 550px) { .row { grid-template-columns: 1fr; gap: 0; } .access-user-row { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
@@ -49,12 +54,36 @@
     <button type="submit" id="save" disabled>Einstellungen speichern</button>
     <p id="status" role="status" aria-live="polite"></p>
   </form>
+  <section class="panel" id="access-user-panel" hidden>
+    <h2>Website-Zugriff</h2>
+    <p>Nur der Hauptadmin kann weitere Discord-Benutzer freischalten. Freigeschaltete Benutzer können dieselbe Channel-Konfiguration verwalten. Ist die Liste leer, kann sich nur ADMIN_WEB_OWNER_ID anmelden.</p>
+    <form id="access-user-form">
+      <div class="row">
+        <label>Discord-Benutzer-ID
+          <input id="access-user-id" inputmode="numeric" pattern="[0-9]+" maxlength="20" autocomplete="off" required>
+        </label>
+        <label>Bezeichnung (optional)
+          <input id="access-user-name" maxlength="80" autocomplete="off">
+        </label>
+      </div>
+      <button type="submit" class="secondary">Zugriff hinzufügen</button>
+    </form>
+    <div id="access-user-list" aria-live="polite"></div>
+    <p id="access-user-status" role="status" aria-live="polite"></p>
+  </section>
   <script>
     const groups = document.querySelector("#groups");
     const status = document.querySelector("#status");
     const channelStatus = document.querySelector("#channel-status");
+    const accessUserPanel = document.querySelector("#access-user-panel");
+    const accessUserForm = document.querySelector("#access-user-form");
+    const accessUserIdInput = document.querySelector("#access-user-id");
+    const accessUserNameInput = document.querySelector("#access-user-name");
+    const accessUserList = document.querySelector("#access-user-list");
+    const accessUserStatus = document.querySelector("#access-user-status");
     let servers = [];
     let languages = [];
+    let accessUsers = [];
     let channelsLoaded = false;
     let pickerIndex = 0;
     const el = (tag, text) => { const node = document.createElement(tag); if (text) node.textContent = text; return node; };
@@ -230,9 +259,78 @@
       const response = await fetch(path, {...options, headers, credentials: "same-origin"});
       const result = await response.json();
       if (response.status === 401) location.assign("/login");
-      if (!response.ok) throw new Error(result.error);
+      if (!response.ok) {
+        const error = new Error(result.error || "Anfrage fehlgeschlagen.");
+        error.status = response.status;
+        throw error;
+      }
       return result;
     }
+    function renderAccessUsers() {
+      accessUserList.replaceChildren();
+      if (!accessUsers.length) {
+        accessUserList.appendChild(el("p", "Keine weiteren Benutzer freigeschaltet."));
+        return;
+      }
+      for (const user of accessUsers) {
+        const row = el("div"); row.className = "access-user-row";
+        const label = el("span", user.name ? `${user.name} (${user.id})` : user.id);
+        const name = el("input"); name.value = user.name; name.maxLength = 80;
+        name.setAttribute("aria-label", `Bezeichnung für ${user.id}`);
+        const save = el("button", "Bezeichnung speichern");
+        save.type = "button"; save.className = "secondary";
+        save.onclick = () => saveAccessUsers(accessUsers.map(entry =>
+          entry.id === user.id ? {...entry, name: name.value.trim()} : entry
+        ));
+        const remove = el("button", "Entfernen");
+        remove.type = "button"; remove.className = "secondary";
+        remove.onclick = () => saveAccessUsers(accessUsers.filter(entry => entry.id !== user.id));
+        row.append(label, name, save, remove);
+        accessUserList.appendChild(row);
+      }
+    }
+    async function saveAccessUsers(users) {
+      accessUserStatus.textContent = "Speichere …"; accessUserStatus.className = "";
+      try {
+        const result = await request("/api/access-users", {
+          method: "PUT", body: JSON.stringify({users})
+        });
+        accessUsers = result.users; renderAccessUsers();
+        accessUserStatus.textContent = "Website-Zugriffe gespeichert.";
+        accessUserStatus.className = "success";
+        return true;
+      } catch (error) {
+        accessUserStatus.textContent = error.message;
+        accessUserStatus.className = "error";
+        return false;
+      }
+    }
+    async function loadAccessUsers() {
+      try {
+        const result = await request("/api/access-users");
+        accessUsers = result.users; accessUserPanel.hidden = false;
+        renderAccessUsers();
+      } catch (error) {
+        if (error.status !== 401 && error.status !== 403) {
+          accessUserStatus.textContent = error.message;
+          accessUserStatus.className = "error";
+        }
+      }
+    }
+    accessUserForm.onsubmit = async event => {
+      event.preventDefault();
+      const id = accessUserIdInput.value.trim();
+      if (!/^[0-9]{1,20}$/.test(id) || accessUsers.some(user => user.id === id)) {
+        accessUserStatus.textContent = "Gib eine gültige, noch nicht freigeschaltete Discord-ID ein.";
+        accessUserStatus.className = "error";
+        return;
+      }
+      if (await saveAccessUsers([...accessUsers, {
+        id, name: accessUserNameInput.value.trim()
+      }])) {
+        accessUserIdInput.value = ""; accessUserNameInput.value = "";
+      }
+    };
     document.querySelector("#logout").onclick = async () => {
       try {
         await request("/logout", {method: "POST"});
@@ -276,6 +374,7 @@
       data.groups.forEach(addGroup);
       document.querySelector("#add-group").disabled = false;
       document.querySelector("#save").disabled = false;
+      loadAccessUsers();
       loadChannels();
     }).catch(error => { status.textContent = error.message; status.className = "error"; });
   </script>

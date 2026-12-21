@@ -1,6 +1,5 @@
 import asyncio
 import http.client
-import io
 import json
 import os
 from pathlib import Path
@@ -9,14 +8,13 @@ import threading
 import unittest
 from types import SimpleNamespace
 from http.cookies import SimpleCookie
-import urllib.error
 import urllib.parse
 from unittest.mock import AsyncMock, patch
 
 from config_ui import (
     ADMIN_SESSION_COOKIE, OAUTH_STATE_COOKIE, ConfigServer, available_languages,
-    discover_channels, discord_oauth_user_id, effective_web_settings, public_settings,
-    read_settings, save_settings,
+    discover_channels, discord_oauth_user, effective_web_settings, public_settings,
+    read_settings, save_admin_web_users, save_settings,
 )
 from main import build_group_translation_routes, load_channel_groups
 
@@ -220,51 +218,109 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings["ADMIN_WEB_PORT"], "9000")
 
 
-class DiscordOAuthTests(unittest.TestCase):
-    def test_exchanges_code_and_uses_bearer_identity_endpoint(self) -> None:
-        token_response = b'{"access_token":"oauth-access","token_type":"Bearer"}'
-        user_response = b'{"id":"1234567890"}'
-        with patch(
-            "config_ui.urllib.request.urlopen",
-            side_effect=[io.BytesIO(token_response), io.BytesIO(user_response)],
-        ) as urlopen:
-            user_id = discord_oauth_user_id(
+class FakeOAuthResponse:
+    def __init__(self, status: int, payload: object) -> None:
+        self.status = status
+        self.payload = payload
+
+    async def __aenter__(self) -> "FakeOAuthResponse":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        pass
+
+    async def json(self, **kwargs: object) -> object:
+        return self.payload
+
+
+class FakeOAuthSession:
+    def __init__(
+        self,
+        responses: list[FakeOAuthResponse],
+        requests: list[tuple],
+        **kwargs: object,
+    ) -> None:
+        self.responses = iter(responses)
+        self.requests = requests
+        self.options = kwargs
+
+    async def __aenter__(self) -> "FakeOAuthSession":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        pass
+
+    def post(self, url: str, *, data: dict[str, str]) -> FakeOAuthResponse:
+        self.requests.append(("POST", url, data))
+        return next(self.responses)
+
+    def get(self, url: str, *, headers: dict[str, str]) -> FakeOAuthResponse:
+        self.requests.append(("GET", url, headers))
+        return next(self.responses)
+
+
+class DiscordOAuthTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exchanges_code_and_uses_bearer_identity_endpoint(self) -> None:
+        requests = []
+        session_options = {}
+        responses = [
+            FakeOAuthResponse(200, {"access_token": "oauth-access", "token_type": "Bearer"}),
+            FakeOAuthResponse(
+                200,
+                {"id": "1234567890", "global_name": "Translator Admin", "username": "admin"},
+            ),
+        ]
+
+        def create_session(**kwargs: object) -> FakeOAuthSession:
+            session_options.update(kwargs)
+            return FakeOAuthSession(responses, requests, **kwargs)
+
+        with patch("config_ui.aiohttp.ClientSession", side_effect=create_session):
+            user = await discord_oauth_user(
                 "authorization-code",
                 client_id="application-id",
                 client_secret="client-secret",
                 redirect_uri="https://admin.example.test/oauth/callback",
             )
 
-        self.assertEqual(user_id, "1234567890")
-        token_request = urlopen.call_args_list[0].args[0]
-        self.assertEqual(token_request.full_url, "https://discord.com/api/oauth2/token")
+        self.assertEqual(user, {"id": "1234567890", "name": "Translator Admin"})
+        self.assertEqual(session_options["trust_env"], False)
+        self.assertEqual(requests[0][0], "POST")
+        self.assertEqual(requests[0][1], "https://discord.com/api/oauth2/token")
         self.assertEqual(
-            urllib.parse.parse_qs(token_request.data.decode()),
+            requests[0][2],
             {
-                "client_id": ["application-id"],
-                "client_secret": ["client-secret"],
-                "grant_type": ["authorization_code"],
-                "code": ["authorization-code"],
-                "redirect_uri": ["https://admin.example.test/oauth/callback"],
+                "client_id": "application-id",
+                "client_secret": "client-secret",
+                "grant_type": "authorization_code",
+                "code": "authorization-code",
+                "redirect_uri": "https://admin.example.test/oauth/callback",
             },
         )
-        user_request = urlopen.call_args_list[1].args[0]
-        self.assertEqual(user_request.full_url, "https://discord.com/api/users/@me")
-        self.assertEqual(user_request.get_header("Authorization"), "Bearer oauth-access")
-
-    def test_reports_safe_error_code_for_token_exchange_failure(self) -> None:
-        error = urllib.error.HTTPError(
-            "https://discord.com/api/oauth2/token",
-            400,
-            "Bad Request",
-            {},
-            io.BytesIO(
-                b'{"error":"invalid_grant","error_description":"do-not-log-this"}'
+        self.assertEqual(
+            requests[1],
+            (
+                "GET",
+                "https://discord.com/api/users/@me",
+                {"Authorization": "Bearer oauth-access"},
             ),
         )
-        with patch("config_ui.urllib.request.urlopen", side_effect=error):
-            with self.assertRaisesRegex(RuntimeError, "HTTP 400, invalid_grant") as raised:
-                discord_oauth_user_id(
+
+    async def test_reports_safe_error_code_for_token_exchange_failure(self) -> None:
+        responses = [
+            FakeOAuthResponse(
+                403,
+                {"error": "invalid_client", "error_description": "do-not-log-this"},
+            ),
+        ]
+        with patch(
+            "config_ui.aiohttp.ClientSession",
+            side_effect=lambda **kwargs: FakeOAuthSession(responses, [], **kwargs),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "HTTP 403, invalid_client"
+            ) as raised:
+                await discord_oauth_user(
                     "authorization-code",
                     client_id="application-id",
                     client_secret="client-secret",
@@ -272,13 +328,16 @@ class DiscordOAuthTests(unittest.TestCase):
                 )
         self.assertNotIn("do-not-log-this", str(raised.exception))
 
-    def test_rejects_malformed_token_response(self) -> None:
+    async def test_rejects_malformed_token_response(self) -> None:
+        responses = [
+            FakeOAuthResponse(200, {"access_token": "oauth-access", "token_type": []}),
+        ]
         with patch(
-            "config_ui.urllib.request.urlopen",
-            return_value=io.BytesIO(b'{"access_token":"oauth-access","token_type":[]}'),
+            "config_ui.aiohttp.ClientSession",
+            side_effect=lambda **kwargs: FakeOAuthSession(responses, [], **kwargs),
         ):
             with self.assertRaisesRegex(RuntimeError, "invalid token response"):
-                discord_oauth_user_id(
+                await discord_oauth_user(
                     "authorization-code",
                     client_id="application-id",
                     client_secret="client-secret",
@@ -382,8 +441,13 @@ class HttpTests(unittest.TestCase):
                     callback_path = "/oauth/callback?" + urllib.parse.urlencode({
                         "code": "authorization-code",
                         "state": state,
+                        "iss": "https://discord.com",
                     })
-                    with patch("config_ui.discord_oauth_user_id", return_value="456"):
+                    with patch(
+                        "config_ui.discord_oauth_user",
+                        new_callable=AsyncMock,
+                        return_value={"id": "456", "name": "Owner"},
+                    ):
                         conn.request(
                             "GET",
                             callback_path,
@@ -424,6 +488,38 @@ class HttpTests(unittest.TestCase):
                         "de",
                         {language["code"] for language in json.loads(response.read())["languages"]},
                     )
+                    conn.request("GET", "/api/access-users", headers=headers)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(json.loads(response.read())["users"], [])
+                    access_headers = {**headers, "Origin": origin}
+                    conn.request(
+                        "PUT",
+                        "/api/access-users",
+                        json.dumps({"users": [{"id": "999", "name": "Helper"}]}),
+                        access_headers,
+                    )
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(
+                        json.loads(response.read())["users"],
+                        [{"id": "999", "name": "Helper"}],
+                    )
+                    self.assertEqual(
+                        json.loads(
+                            (env_path.with_name("admin_web_users.json")).read_text()
+                        )["users"],
+                        [{"id": "999", "name": "Helper"}],
+                    )
+                    conn.request(
+                        "PUT",
+                        "/api/access-users",
+                        json.dumps({"users": [{"id": "456", "name": "Owner"}]}),
+                        access_headers,
+                    )
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 400)
+                    response.read()
 
                     headers["Origin"] = "https://attacker.example"
                     conn.request("POST", "/api/settings", json.dumps(example_settings()), headers)
@@ -486,8 +582,9 @@ class HttpTests(unittest.TestCase):
                     callback = "/oauth/callback?" + urllib.parse.urlencode({
                         "code": "code",
                         "state": state,
+                        "iss": "https://discord.com",
                     })
-                    with patch("config_ui.discord_oauth_user_id") as exchange:
+                    with patch("config_ui.discord_oauth_user", new_callable=AsyncMock) as exchange:
                         conn.request(
                             "GET",
                             callback,
@@ -501,7 +598,30 @@ class HttpTests(unittest.TestCase):
                         response.read()
                         exchange.assert_not_called()
 
-                    with patch("config_ui.discord_oauth_user_id", return_value="999"):
+                    invalid_issuer_callback = "/oauth/callback?" + urllib.parse.urlencode({
+                        "code": "code",
+                        "state": state,
+                        "iss": "https://attacker.example",
+                    })
+                    with patch("config_ui.discord_oauth_user", new_callable=AsyncMock) as exchange:
+                        conn.request(
+                            "GET",
+                            invalid_issuer_callback,
+                            headers={
+                                **headers,
+                                "Cookie": f"{OAUTH_STATE_COOKIE}={state}",
+                            },
+                        )
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 400)
+                        response.read()
+                        exchange.assert_not_called()
+
+                    with patch(
+                        "config_ui.discord_oauth_user",
+                        new_callable=AsyncMock,
+                        return_value={"id": "999", "name": "Not owner"},
+                    ):
                         conn.request(
                             "GET",
                             callback,
@@ -528,6 +648,134 @@ class HttpTests(unittest.TestCase):
                     )
                     response = conn.getresponse()
                     self.assertEqual(response.status, 400)
+                    response.read()
+                finally:
+                    server.shutdown()
+                    thread.join()
+
+    def test_allowlisted_user_can_login_but_cannot_manage_access(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            write_oauth_settings(env_path)
+            save_admin_web_users(
+                env_path.with_name("admin_web_users.json"),
+                {"999": "Helper"},
+            )
+            with ConfigServer(env_path, port=0) as server:
+                thread = threading.Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", server.server_port, timeout=5
+                    )
+                    self.addCleanup(conn.close)
+                    host = "admin.example.test"
+                    conn.request("GET", "/login", headers={"Host": host})
+                    response = conn.getresponse()
+                    oauth_cookie = SimpleCookie()
+                    oauth_cookie.load(response.getheader("Set-Cookie"))
+                    state = oauth_cookie[OAUTH_STATE_COOKIE].value
+                    response.read()
+                    callback = "/oauth/callback?" + urllib.parse.urlencode({
+                        "code": "authorization-code",
+                        "state": state,
+                        "iss": "https://discord.com",
+                    })
+                    with patch(
+                        "config_ui.discord_oauth_user",
+                        new_callable=AsyncMock,
+                        return_value={"id": "999", "name": "Helper"},
+                    ):
+                        conn.request(
+                            "GET",
+                            callback,
+                            headers={
+                                "Host": host,
+                                "Cookie": f"{OAUTH_STATE_COOKIE}={state}",
+                            },
+                        )
+                        response = conn.getresponse()
+                    self.assertEqual(response.status, 303)
+                    session_cookie = SimpleCookie()
+                    for set_cookie in response.headers.get_all("Set-Cookie"):
+                        session_cookie.load(set_cookie)
+                    session_id = session_cookie[ADMIN_SESSION_COOKIE].value
+                    response.read()
+
+                    headers = {
+                        "Host": host,
+                        "Cookie": f"{ADMIN_SESSION_COOKIE}={session_id}",
+                    }
+                    conn.request("GET", "/api/settings", headers=headers)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    response.read()
+                    conn.request("GET", "/api/access-users", headers=headers)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 403)
+                    response.read()
+                    conn.request(
+                        "PUT",
+                        "/api/access-users",
+                        json.dumps({"users": []}),
+                        {**headers, "Origin": "https://admin.example.test"},
+                    )
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 403)
+                    response.read()
+
+                    owner_conn = http.client.HTTPConnection(
+                        "127.0.0.1", server.server_port, timeout=5
+                    )
+                    self.addCleanup(owner_conn.close)
+                    owner_conn.request("GET", "/login", headers={"Host": host})
+                    response = owner_conn.getresponse()
+                    owner_oauth_cookie = SimpleCookie()
+                    owner_oauth_cookie.load(response.getheader("Set-Cookie"))
+                    owner_state = owner_oauth_cookie[OAUTH_STATE_COOKIE].value
+                    response.read()
+                    owner_callback = "/oauth/callback?" + urllib.parse.urlencode({
+                        "code": "owner-code",
+                        "state": owner_state,
+                        "iss": "https://discord.com",
+                    })
+                    with patch(
+                        "config_ui.discord_oauth_user",
+                        new_callable=AsyncMock,
+                        return_value={"id": "456", "name": "Owner"},
+                    ):
+                        owner_conn.request(
+                            "GET",
+                            owner_callback,
+                            headers={
+                                "Host": host,
+                                "Cookie": f"{OAUTH_STATE_COOKIE}={owner_state}",
+                            },
+                        )
+                        response = owner_conn.getresponse()
+                    owner_session_cookie = SimpleCookie()
+                    for set_cookie in response.headers.get_all("Set-Cookie"):
+                        owner_session_cookie.load(set_cookie)
+                    owner_session_id = owner_session_cookie[ADMIN_SESSION_COOKIE].value
+                    response.read()
+                    owner_headers = {
+                        "Host": host,
+                        "Origin": "https://admin.example.test",
+                        "Cookie": f"{ADMIN_SESSION_COOKIE}={owner_session_id}",
+                    }
+                    owner_conn.request(
+                        "PUT",
+                        "/api/access-users",
+                        json.dumps({"users": []}),
+                        owner_headers,
+                    )
+                    response = owner_conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    response.read()
+
+                    conn.request("GET", "/api/settings", headers=headers)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 401)
                     response.read()
                 finally:
                     server.shutdown()
