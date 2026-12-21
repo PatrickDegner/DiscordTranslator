@@ -1,7 +1,7 @@
 # Discord Translator
 
 Translate conversations between Discord text channels with Google Gemini or OpenAI.
-Choose channels and languages in a local browser UI; keep credentials and model
+Choose channels and languages in a browser UI; keep credentials and model
 names in `.env`.
 
 Google Cloud Translation is not currently integrated.
@@ -111,12 +111,46 @@ same key.
 | `OPENAI_API_KEY` | OpenAI API key; required for OpenAI. |
 | `OPENAI_MODEL` | OpenAI chat model ID. Defaults to `gpt-4o-mini` if unset. |
 | `MESSAGE_STORE_PATH` | Optional SQLite path; defaults to `translator_state.sqlite3`. |
+| `DISCORD_OAUTH_CLIENT_ID` | Discord application client ID; required to enable the admin website. |
+| `DISCORD_OAUTH_CLIENT_SECRET` | Discord OAuth client secret; required to enable the admin website. |
+| `DISCORD_OAUTH_REDIRECT_URI` | Exact Discord OAuth callback URI, ending in `/oauth/callback`. |
+| `ADMIN_WEB_OWNER_ID` | Discord user ID allowed to sign in to the admin website. |
+| `ADMIN_WEB_HOST` | Bind address for the website; defaults to `127.0.0.1`. |
+| `ADMIN_WEB_PORT` | Listening port for the website; defaults to `8484`. |
 
 Existing process environment variables override `.env`. The UI does not
 display or change credentials, model names, or the database path.
 
 > **Keep `.env` private.** It stores the bot token and API key unencrypted.
 > Never commit, share, or paste them into logs or support requests.
+
+#### Admin website and Cloudflare Tunnel
+
+To enable the admin website, set all four OAuth values in `.env`. For example:
+
+```dotenv
+DISCORD_OAUTH_CLIENT_ID=your-discord-application-id
+DISCORD_OAUTH_CLIENT_SECRET=your-discord-oauth-client-secret
+DISCORD_OAUTH_REDIRECT_URI=https://translator.example.com/oauth/callback
+ADMIN_WEB_OWNER_ID=your-discord-user-id
+ADMIN_WEB_HOST=127.0.0.1
+ADMIN_WEB_PORT=8484
+```
+
+Register the exact redirect URI in the Discord Developer Portal. The website
+requests only the `identify` OAuth scope and permits sign-in only for
+`ADMIN_WEB_OWNER_ID`; other Discord accounts are denied. Leave the OAuth
+settings blank to keep the website disabled. The admin website uses in-memory
+sessions, so restarting it signs out existing sessions.
+
+For a Cloudflare Tunnel running on the same machine, keep
+`ADMIN_WEB_HOST=127.0.0.1` and `ADMIN_WEB_PORT=8484`, and configure the tunnel
+service to forward the public hostname to `http://127.0.0.1:8484`. If
+`cloudflared` runs on another machine or container, bind to an address reachable
+from it and restrict that port to the tunnel host with your firewall. HTTPS is
+terminated by Cloudflare; use the public HTTPS hostname in the registered
+redirect URI. If you override the tunnel's origin `Host` header, set it to that
+same public hostname.
 
 ### 3. Set up the Discord bot
 
@@ -144,7 +178,7 @@ Start the configuration UI:
 python config_ui.py
 ```
 
-1. Open the URL printed in the terminal if it doesn't open automatically.
+1. Open the admin website URL printed in the terminal.
 2. The UI loads visible text channels. Use **Discord-Channels laden** to refresh.
 3. Give the group a unique name starting with an ASCII letter; use only ASCII
    letters, numbers, and underscores.
@@ -154,9 +188,9 @@ python config_ui.py
    for another independent group. A channel can belong to only one group.
 6. Select **Einstellungen speichern**. Restart the bot after any changes.
 
-The UI listens only on `127.0.0.1`, uses a per-run access token, and writes
-channel groups to `settings.json`. Don't share the UI URL. Closing the UI does
-not stop a running bot.
+The UI listens on `ADMIN_WEB_HOST:ADMIN_WEB_PORT`, requires the configured
+Discord owner to sign in, and writes channel groups to `settings.json`. Closing
+the UI does not stop a running bot.
 
 ### 5. Start the bot
 

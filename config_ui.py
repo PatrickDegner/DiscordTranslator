@@ -1,6 +1,7 @@
 import asyncio
 import gettext
 import hmac
+import html
 import json
 import logging
 import os
@@ -8,8 +9,13 @@ from pathlib import Path
 import secrets
 import tempfile
 import threading
-import webbrowser
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import discord
 import pycountry
@@ -22,6 +28,17 @@ ROOT = Path(__file__).resolve().parent
 ENV_PATH = ROOT / ".env"
 HTML_PATH = ROOT / "config_ui.html"
 MAX_BODY = 64 * 1024
+OAUTH_STATE_TTL_SECONDS = 600
+ADMIN_SESSION_TTL_SECONDS = 8 * 60 * 60
+MAX_PENDING_OAUTH_STATES = 256
+OAUTH_STATE_COOKIE = "translator_oauth_state"
+ADMIN_SESSION_COOKIE = "translator_admin_session"
+DISCORD_OAUTH_SETTINGS = (
+    "DISCORD_OAUTH_CLIENT_ID",
+    "DISCORD_OAUTH_CLIENT_SECRET",
+    "DISCORD_OAUTH_REDIRECT_URI",
+    "ADMIN_WEB_OWNER_ID",
+)
 POPULAR_LANGUAGE_CODES = (
     "en", "zh", "hi", "es", "fr", "ar", "bn", "pt", "ru", "ur",
     "id", "de", "ja", "mr", "te", "tr", "ta", "vi", "ko", "it",
@@ -31,6 +48,87 @@ POPULAR_LANGUAGE_CODES = (
 
 def read_settings(path: Path) -> dict[str, str]:
     return {key: value or "" for key, value in dotenv_values(path).items()}
+
+
+def effective_web_settings(path: Path) -> dict[str, str]:
+    settings = read_settings(path)
+    for key in (*DISCORD_OAUTH_SETTINGS, "ADMIN_WEB_HOST", "ADMIN_WEB_PORT"):
+        if key in os.environ:
+            settings[key] = os.environ[key]
+    return settings
+
+
+def discord_oauth_user_id(
+    code: str,
+    *,
+    client_id: str,
+    client_secret: str,
+    redirect_uri: str,
+) -> str:
+    token_request = urllib.request.Request(
+        "https://discord.com/api/oauth2/token",
+        data=urllib.parse.urlencode({
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+        }).encode("ascii"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    try:
+        with urllib.request.urlopen(token_request, timeout=15) as response:
+            token_result = json.loads(response.read(65536))
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise RuntimeError("Discord OAuth token exchange failed.") from None
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ):
+        raise RuntimeError("Could not reach Discord OAuth.") from None
+
+    token_type = token_result.get("token_type") if isinstance(token_result, dict) else None
+    if (
+        not isinstance(token_result, dict)
+        or not isinstance(token_result.get("access_token"), str)
+        or not token_result["access_token"]
+        or not isinstance(token_type, str)
+        or token_type.casefold() != "bearer"
+    ):
+        raise RuntimeError("Discord OAuth returned an invalid token response.")
+
+    user_request = urllib.request.Request(
+        "https://discord.com/api/users/@me",
+        headers={"Authorization": f"Bearer {token_result['access_token']}"},
+    )
+    try:
+        with urllib.request.urlopen(user_request, timeout=15) as response:
+            user_result = json.loads(response.read(65536))
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise RuntimeError("Could not identify the Discord OAuth user.") from None
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ):
+        raise RuntimeError("Could not identify the Discord OAuth user.") from None
+
+    if not isinstance(user_result, dict):
+        raise RuntimeError("Discord OAuth returned an invalid user response.")
+    user_id = user_result.get("id")
+    if isinstance(user_id, bool) or not isinstance(user_id, (str, int)):
+        raise RuntimeError("Discord OAuth returned an invalid user ID.")
+    user_id = str(user_id)
+    if not user_id.isdecimal():
+        raise RuntimeError("Discord OAuth returned an invalid user ID.")
+    return user_id
 
 
 def public_settings(settings: dict[str, str], channels_path: Path) -> dict:
@@ -139,54 +237,298 @@ async def discover_channels(token: str) -> list[dict]:
 
 class ConfigHandler(BaseHTTPRequestHandler):
     server: "ConfigServer"
+    server_version = "DiscordTranslatorUI"
+    sys_version = ""
 
     def log_message(self, format: str, *args: object) -> None:
-        logging.info("UI: " + format, *args)
+        logging.info("UI: %s %s", self.command, urlsplit(self.path).path)
+
+    def expected_host(self) -> bool:
+        host = self.headers.get("Host", "")
+        return hmac.compare_digest(host.casefold(), self.server.public_host.casefold())
+
+    def cookie(self, name: str) -> str:
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return ""
+        morsel = cookies.get(name)
+        return morsel.value if morsel is not None else ""
 
     def authorized(self) -> bool:
-        return (
-            self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
-            and hmac.compare_digest(self.headers.get("X-UI-Token", ""), self.server.token)
+        if not self.expected_host():
+            return False
+        session_id = self.cookie(ADMIN_SESSION_COOKIE)
+        if not session_id:
+            return False
+        now = time.monotonic()
+        with self.server.auth_lock:
+            session = self.server.sessions.get(session_id)
+            if session is None:
+                return False
+            user_id, expires_at = session
+            if expires_at <= now:
+                del self.server.sessions[session_id]
+                return False
+            return hmac.compare_digest(user_id, self.server.owner_id)
+
+    def security_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         )
 
-    def send_json(self, status: int, value: dict) -> None:
+    def send_json(
+        self,
+        status: int,
+        value: dict,
+        extra_headers: tuple[tuple[str, str], ...] = (),
+    ) -> None:
         content = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
+        self.security_headers()
+        for name, header_value in extra_headers:
+            self.send_header(name, header_value)
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         self.wfile.write(content)
 
+    def send_html(self, status: int, content: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.security_headers()
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def send_html_with_cookie(self, status: int, content: bytes, cookie: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.security_headers()
+        self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def send_page(self, status: int, message: str) -> None:
+        content = (
+            "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+            "<title>Discord Translator</title><body>"
+            f"<p>{html.escape(message)}</p><p><a href=\"/login\">Sign in with Discord</a></p>"
+            "</body></html>"
+        ).encode("utf-8")
+        self.send_html(status, content)
+
+    def cookie_header(self, name: str, value: str, max_age: int) -> str:
+        cookie = f"{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+        if self.server.cookie_secure:
+            cookie += "; Secure"
+        return cookie
+
+    def send_redirect(
+        self,
+        location: str,
+        *,
+        status: int = 303,
+        cookies: tuple[str, ...] = (),
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.security_headers()
+        for cookie in cookies:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def begin_oauth(self) -> None:
+        state = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        with self.server.auth_lock:
+            self.server.oauth_states = {
+                key: expires_at
+                for key, expires_at in self.server.oauth_states.items()
+                if expires_at > now
+            }
+            if len(self.server.oauth_states) >= MAX_PENDING_OAUTH_STATES:
+                state_capacity_reached = True
+            else:
+                self.server.oauth_states[state] = now + OAUTH_STATE_TTL_SECONDS
+                state_capacity_reached = False
+        if state_capacity_reached:
+            self.send_json(429, {"error": "Zu viele aktive Discord-Anmeldungen. Bitte später erneut versuchen."})
+            return
+        query = urllib.parse.urlencode({
+            "client_id": self.server.oauth_client_id,
+            "redirect_uri": self.server.redirect_uri,
+            "response_type": "code",
+            "scope": "identify",
+            "state": state,
+        })
+        self.send_redirect(
+            f"https://discord.com/oauth2/authorize?{query}",
+            status=302,
+            cookies=(self.cookie_header(OAUTH_STATE_COOKIE, state, OAUTH_STATE_TTL_SECONDS),),
+        )
+
+    def finish_oauth(self, query: dict[str, list[str]]) -> None:
+        clear_state_cookie = self.cookie_header(OAUTH_STATE_COOKIE, "", 0)
+        states = query.get("state", [])
+        codes = query.get("code", [])
+        state_cookie = self.cookie(OAUTH_STATE_COOKIE)
+        if len(states) != 1 or not states[0]:
+            self.send_html_with_cookie(
+                400,
+                b"<!doctype html><html><meta charset=\"utf-8\"><title>Invalid sign-in</title>"
+                b"<p>Invalid sign-in request.</p>",
+                clear_state_cookie,
+            )
+            return
+        state = states[0]
+        now = time.monotonic()
+        with self.server.auth_lock:
+            expires_at = self.server.oauth_states.get(state)
+            state_is_valid = (
+                expires_at is not None
+                and expires_at > now
+                and bool(state_cookie)
+                and hmac.compare_digest(state_cookie, state)
+            )
+            if state_is_valid:
+                del self.server.oauth_states[state]
+        if not state_is_valid:
+            self.send_html_with_cookie(
+                400,
+                b"<!doctype html><html><meta charset=\"utf-8\"><title>Expired sign-in</title>"
+                b"<p>Sign-in request expired. Please try again.</p>",
+                clear_state_cookie,
+            )
+            return
+        if query.get("error") or len(codes) != 1 or not codes[0]:
+            self.send_html_with_cookie(
+                403,
+                b"<!doctype html><html><meta charset=\"utf-8\"><title>Sign-in cancelled</title>"
+                b"<p>Discord sign-in was cancelled or denied.</p><a href=\"/login\">Try again</a>",
+                clear_state_cookie,
+            )
+            return
+        try:
+            user_id = discord_oauth_user_id(
+                codes[0],
+                client_id=self.server.oauth_client_id,
+                client_secret=self.server.oauth_client_secret,
+                redirect_uri=self.server.redirect_uri,
+            )
+        except RuntimeError as exc:
+            logging.warning("Discord OAuth failed: %s", exc)
+            self.send_html_with_cookie(
+                502,
+                b"<!doctype html><html><meta charset=\"utf-8\"><title>Sign-in failed</title>"
+                b"<p>Discord sign-in failed. Please try again later.</p>",
+                clear_state_cookie,
+            )
+            return
+        if not hmac.compare_digest(user_id, self.server.owner_id):
+            self.send_html_with_cookie(
+                403,
+                b"<!doctype html><html><meta charset=\"utf-8\"><title>Access denied</title>"
+                b"<p>This Discord account is not authorized to use the admin website.</p>",
+                clear_state_cookie,
+            )
+            return
+
+        session_id = secrets.token_urlsafe(32)
+        with self.server.auth_lock:
+            self.server.sessions = {
+                key: session
+                for key, session in self.server.sessions.items()
+                if session[1] > now
+            }
+            self.server.sessions[session_id] = (
+                user_id,
+                now + ADMIN_SESSION_TTL_SECONDS,
+            )
+        self.send_redirect(
+            "/",
+            cookies=(
+                clear_state_cookie,
+                self.cookie_header(
+                    ADMIN_SESSION_COOKIE,
+                    session_id,
+                    ADMIN_SESSION_TTL_SECONDS,
+                ),
+            ),
+        )
+
     def do_GET(self) -> None:
-        if self.path == "/" and self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}":
-            content = HTML_PATH.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
-        elif self.path == "/api/settings" and self.authorized():
-            try:
-                with self.server.settings_lock:
-                    settings = public_settings(
-                        read_settings(self.server.env_path), self.server.channels_path,
-                    )
-            except (ValueError, OSError) as exc:
-                self.send_json(500, {"error": str(exc)})
-                return
-            self.send_json(200, settings)
-        elif self.path == "/api/languages" and self.authorized():
-            self.send_json(200, {"languages": available_languages()})
-        else:
+        parsed = urlsplit(self.path)
+        if not self.expected_host():
             self.send_json(403, {"error": "Zugriff verweigert."})
+        elif parsed.path == "/login":
+            if self.authorized():
+                self.send_redirect("/")
+            else:
+                self.begin_oauth()
+        elif parsed.path == "/oauth/callback":
+            self.finish_oauth(parse_qs(parsed.query, keep_blank_values=True))
+        elif parsed.path == "/":
+            if not self.authorized():
+                self.send_redirect("/login")
+                return
+            try:
+                self.send_html(200, HTML_PATH.read_bytes())
+            except OSError:
+                logging.exception("Could not read the admin website.")
+                self.send_json(500, {"error": "Website konnte nicht geladen werden."})
+        elif parsed.path == "/logged-out":
+            self.send_page(200, "You have been signed out.")
+        elif parsed.path in ("/api/settings", "/api/languages"):
+            if not self.authorized():
+                self.send_json(401, {"error": "Bitte erneut mit Discord anmelden."})
+                return
+            if parsed.path == "/api/settings":
+                try:
+                    with self.server.settings_lock:
+                        settings = public_settings(
+                            read_settings(self.server.env_path), self.server.channels_path,
+                        )
+                except (ValueError, OSError) as exc:
+                    self.send_json(500, {"error": str(exc)})
+                    return
+                self.send_json(200, settings)
+            else:
+                self.send_json(200, {"languages": available_languages()})
+        else:
+            self.send_json(404, {"error": "Nicht gefunden."})
 
     def do_POST(self) -> None:
-        origin = f"http://127.0.0.1:{self.server.server_port}"
-        if (self.path not in ("/api/settings", "/api/channels") or not self.authorized()
-                or self.headers.get("Origin") != origin):
+        if not self.expected_host() or self.headers.get("Origin") != self.server.public_origin:
             self.send_json(403, {"error": "Zugriff verweigert."})
+            return
+        if self.path not in ("/api/settings", "/api/channels", "/logout"):
+            self.send_json(404, {"error": "Nicht gefunden."})
+            return
+        if not self.authorized():
+            self.send_json(401, {"error": "Bitte erneut mit Discord anmelden."})
+            return
+        if self.path == "/logout":
+            session_id = self.cookie(ADMIN_SESSION_COOKIE)
+            with self.server.auth_lock:
+                self.server.sessions.pop(session_id, None)
+            self.send_json(
+                200,
+                {"message": "Abgemeldet."},
+                extra_headers=(
+                    ("Set-Cookie", self.cookie_header(ADMIN_SESSION_COOKIE, "", 0)),
+                ),
+            )
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -217,24 +559,113 @@ class ConfigHandler(BaseHTTPRequestHandler):
 
 
 class ConfigServer(ThreadingHTTPServer):
-    def __init__(self, env_path: Path = ENV_PATH) -> None:
-        super().__init__(("127.0.0.1", 0), ConfigHandler)
-        self.token = secrets.token_urlsafe(32)
+    def __init__(
+        self,
+        env_path: Path = ENV_PATH,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+    ) -> None:
+        settings = effective_web_settings(env_path)
+        oauth_values = {
+            key: settings.get(key, "").strip()
+            for key in DISCORD_OAUTH_SETTINGS
+        }
+        configured = [bool(value) for value in oauth_values.values()]
+        if not any(configured):
+            raise ValueError("Discord OAuth is not configured; the admin website is disabled.")
+        if not all(configured):
+            missing = [key for key, value in oauth_values.items() if not value]
+            raise ValueError(
+                "Discord OAuth configuration is incomplete: " + ", ".join(missing) + "."
+            )
+        client_id = oauth_values["DISCORD_OAUTH_CLIENT_ID"]
+        owner_id = oauth_values["ADMIN_WEB_OWNER_ID"]
+        if not client_id.isdecimal() or int(client_id) <= 0:
+            raise ValueError("DISCORD_OAUTH_CLIENT_ID must be a positive Discord application ID.")
+        if not owner_id.isdecimal() or int(owner_id) <= 0:
+            raise ValueError("ADMIN_WEB_OWNER_ID must be a positive Discord user ID.")
+
+        redirect_uri = oauth_values["DISCORD_OAUTH_REDIRECT_URI"]
+        parsed_redirect = urlsplit(redirect_uri)
+        try:
+            redirect_port = parsed_redirect.port
+        except ValueError as exc:
+            raise ValueError("DISCORD_OAUTH_REDIRECT_URI has an invalid port.") from exc
+        if (
+            parsed_redirect.scheme not in ("https", "http")
+            or not parsed_redirect.hostname
+            or parsed_redirect.username is not None
+            or parsed_redirect.password is not None
+            or parsed_redirect.path != "/oauth/callback"
+            or parsed_redirect.query
+            or parsed_redirect.fragment
+        ):
+            raise ValueError(
+                "DISCORD_OAUTH_REDIRECT_URI must be an origin ending in /oauth/callback."
+            )
+        redirect_hostname = parsed_redirect.hostname
+        if parsed_redirect.scheme != "https" and redirect_hostname.casefold() not in (
+            "localhost", "127.0.0.1", "::1",
+        ):
+            raise ValueError("Discord OAuth redirect URIs must use HTTPS outside localhost.")
+        try:
+            redirect_hostname = redirect_hostname.encode("idna").decode("ascii").lower()
+        except UnicodeError as exc:
+            raise ValueError("DISCORD_OAUTH_REDIRECT_URI has an invalid hostname.") from exc
+        if ":" in redirect_hostname:
+            redirect_hostname = f"[{redirect_hostname}]"
+        if redirect_port is not None and not (
+            parsed_redirect.scheme == "https" and redirect_port == 443
+            or parsed_redirect.scheme == "http" and redirect_port == 80
+        ):
+            redirect_hostname = f"{redirect_hostname}:{redirect_port}"
+        public_host = redirect_hostname
+        public_origin = f"{parsed_redirect.scheme}://{public_host}"
+
+        configured_host = settings.get("ADMIN_WEB_HOST", "").strip() or "127.0.0.1"
+        configured_port = settings.get("ADMIN_WEB_PORT", "").strip() or "8484"
+        try:
+            bind_port = int(configured_port) if port is None else port
+        except ValueError as exc:
+            raise ValueError("ADMIN_WEB_PORT must be a number between 1 and 65535.") from exc
+        if not 0 <= bind_port <= 65535 or (bind_port == 0 and port is None):
+            raise ValueError("ADMIN_WEB_PORT must be a number between 1 and 65535.")
+        if host is not None and not host.strip():
+            raise ValueError("ADMIN_WEB_HOST must not be empty.")
+
+        super().__init__((host or configured_host, bind_port), ConfigHandler)
         self.env_path = env_path
         self.channels_path = env_path.with_name("settings.json")
+        self.oauth_client_id = client_id
+        self.oauth_client_secret = oauth_values["DISCORD_OAUTH_CLIENT_SECRET"]
+        self.redirect_uri = redirect_uri
+        self.owner_id = owner_id
+        self.public_host = public_host
+        self.public_origin = public_origin
+        self.cookie_secure = parsed_redirect.scheme == "https"
         self.settings_lock = threading.Lock()
+        self.auth_lock = threading.Lock()
+        self.oauth_states: dict[str, float] = {}
+        self.sessions: dict[str, tuple[str, float]] = {}
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    with ConfigServer() as server:
-        url = f"http://127.0.0.1:{server.server_port}/#{server.token}"
-        print(f"Einstellungen öffnen: {url}", flush=True)
-        webbrowser.open(url)
+    try:
+        server = ConfigServer()
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Could not start admin website: {exc}") from exc
+    with server:
+        print(
+            f"Admin website listening on {server.server_address[0]}:{server.server_port}. "
+            f"Open {server.public_origin}/",
+            flush=True,
+        )
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            print("\nOberfläche beendet.")
+            print("\nAdmin website stopped.")
 
 
 if __name__ == "__main__":
