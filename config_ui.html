@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Discord Translator – Einstellungen</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #10131d; color: #eef0ff; }
+    body { max-width: 860px; margin: 0 auto; padding: 2rem 1rem 5rem; }
+    h1 { margin-bottom: .3rem; } h2 { margin-top: 0; font-size: 1.15rem; }
+    p, small { color: #b6bed6; line-height: 1.5; }
+    .panel, fieldset { background: #1b2030; border: 1px solid #343d55; border-radius: 12px; padding: 1.3rem; margin: 1rem 0; }
+    fieldset { margin: .8rem 0; } legend { padding: 0 .4rem; }
+    label { display: block; font-size: .9rem; margin: .75rem 0 .3rem; }
+    input, select { box-sizing: border-box; width: 100%; padding: .7rem; border: 1px solid #49536e; border-radius: 6px; background: #101520; color: inherit; }
+    input:focus, select:focus { outline: 2px solid #8c9eff; }
+    .row { display: grid; grid-template-columns: 2fr 1fr; gap: .8rem; }
+    button { border: 0; border-radius: 6px; padding: .7rem 1rem; cursor: pointer; background: #7289da; color: white; font-weight: 600; margin: .5rem .5rem 0 0; }
+    button.secondary { background: #39435c; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .channel { padding-bottom: .6rem; border-bottom: 1px solid #343d55; }
+    .remove-channel { grid-column: 1 / -1; justify-self: end; margin: 0; }
+    .language-picker { position: relative; }
+    .language-picker input[role="combobox"] { padding-right: 2.5rem; }
+    .language-toggle { position: absolute; right: .1rem; top: .1rem; margin: 0; padding: .6rem; background: transparent; }
+    .language-box { position: relative; }
+    .language-results { position: absolute; z-index: 5; top: 100%; left: 0; right: 0; padding: .4rem; border: 1px solid #49536e; border-radius: 6px; background: #101520; }
+    .language-options { max-height: 220px; overflow-y: auto; }
+    .language-option { padding: .5rem; cursor: pointer; border-radius: 4px; }
+    .language-option:hover, .language-option.active { background: #39435c; }
+    #status { white-space: pre-wrap; min-height: 1.5em; }
+    .error { color: #ff9a9a; } .success { color: #9ce0b1; }
+    @media (max-width: 550px) { .row { grid-template-columns: 1fr; gap: 0; } }
+  </style>
+</head>
+<body>
+  <h1>Discord Translator</h1>
+  <p>Channel-Gruppen konfigurieren. Änderungen gelten nach einem Neustart des Bots.</p>
+  <form id="form">
+    <section class="panel">
+      <h2>Channel-Gruppen</h2>
+      <p>Der Bot zeigt die für ihn sichtbaren Text-Channels seiner Server an. Innerhalb einer Gruppe wird in beide Richtungen übersetzt. Sprachen lassen sich nach Name oder Code suchen.</p>
+      <button type="button" class="secondary" id="load-channels">Discord-Channels laden</button>
+      <p id="channel-status" role="status" aria-live="polite"></p>
+      <div id="groups"></div>
+      <button type="button" class="secondary" id="add-group" disabled>Gruppe hinzufügen</button>
+    </section>
+    <button type="submit" id="save" disabled>Einstellungen speichern</button>
+    <p id="status" role="status" aria-live="polite"></p>
+  </form>
+  <script>
+    const token = location.hash.slice(1) || sessionStorage.getItem("translator-ui-token") || "";
+    if (token) sessionStorage.setItem("translator-ui-token", token);
+    history.replaceState(null, "", "/");
+    const groups = document.querySelector("#groups");
+    const status = document.querySelector("#status");
+    const channelStatus = document.querySelector("#channel-status");
+    let servers = [];
+    let languages = [];
+    let channelsLoaded = false;
+    let pickerIndex = 0;
+    const el = (tag, text) => { const node = document.createElement(tag); if (text) node.textContent = text; return node; };
+    function input(label, value, placeholder) {
+      const wrapper = el("div"), caption = el("label", label), field = el("input");
+      field.value = value || ""; field.placeholder = placeholder;
+      caption.appendChild(field); wrapper.appendChild(caption); return wrapper;
+    }
+    function updateChannelOptions(select, selected) {
+      select.replaceChildren();
+      const empty = el("option", "Channel auswählen"); empty.value = ""; select.appendChild(empty);
+      let found = false;
+      for (const server of servers) {
+        const group = el("optgroup"); group.label = server.name;
+        for (const channel of server.channels) {
+          const option = el("option", `${channel.category ? channel.category + " / " : ""}#${channel.name}`);
+          option.value = channel.id; group.appendChild(option);
+          if (channel.id === selected) found = true;
+        }
+        if (group.children.length) select.appendChild(group);
+      }
+      if (selected && !found) {
+        const option = el("option", `${selected} (${channelsLoaded ? "nicht sichtbar" : "gespeichert"})`);
+        option.value = selected; select.appendChild(option);
+      }
+      select.value = selected || "";
+    }
+    function channelSelect(label, value, required) {
+      const wrapper = el("div"), caption = el("label", label), select = el("select");
+      wrapper.className = "channel-picker";
+      select.className = "channel-id"; select.required = required;
+      updateChannelOptions(select, value || "");
+      caption.appendChild(select); wrapper.appendChild(caption); return wrapper;
+    }
+    function languageSelect(value, required) {
+      const wrapper = el("div"), caption = el("label", "Sprache");
+      const box = el("div"), search = el("input"), hidden = el("input"), toggle = el("button", "▾");
+      const panel = el("div"), list = el("div"), count = el("small");
+      wrapper.className = "language-picker"; box.className = "language-box";
+      toggle.type = "button"; toggle.className = "language-toggle"; toggle.setAttribute("aria-label", "Sprachauswahl öffnen");
+      panel.className = "language-results"; panel.hidden = true;
+      list.className = "language-options"; list.setAttribute("role", "listbox");
+      list.id = `language-options-${++pickerIndex}`;
+      search.setAttribute("role", "combobox"); search.setAttribute("aria-autocomplete", "list");
+      search.setAttribute("aria-expanded", "false"); search.setAttribute("aria-controls", list.id);
+      search.placeholder = "Sprache suchen oder auswählen"; search.autocomplete = "off"; search.required = required;
+      hidden.type = "hidden"; hidden.className = "language";
+      count.setAttribute("aria-live", "polite");
+      let selected = value || "";
+      let shown = [];
+      let active = -1;
+      function label(language) {
+        const names = language.localized === language.name ? language.name : `${language.localized} / ${language.name}`;
+        return `${names} (${language.code})`;
+      }
+      function selectedLabel() {
+        const language = languages.find(item => item.code === selected);
+        return selected ? (language ? label(language) : `${selected} (bisher)`) : "";
+      }
+      function close() {
+        panel.hidden = true;
+        search.setAttribute("aria-expanded", "false");
+        search.removeAttribute("aria-activedescendant");
+      }
+      function choose(language) {
+        selected = language.code;
+        hidden.value = selected; search.value = label(language);
+        search.setCustomValidity(""); close(); search.focus();
+      }
+      function render(text) {
+        const query = text.trim().toLocaleLowerCase();
+        const matches = languages.filter(language =>
+          [language.code, language.name, language.localized].some(part => part.toLocaleLowerCase().includes(query))
+        );
+        if (query) matches.sort((a, b) => Number(b.code === query) - Number(a.code === query));
+        shown = matches.slice(0, 100); active = -1;
+        list.replaceChildren(); search.removeAttribute("aria-activedescendant");
+        for (const [index, language] of shown.entries()) {
+          const option = el("div", label(language));
+          option.className = "language-option"; option.id = `${list.id}-${index}`;
+          option.setAttribute("role", "option"); option.setAttribute("aria-selected", "false");
+          option.addEventListener("mousedown", event => event.preventDefault());
+          option.addEventListener("click", () => choose(language));
+          list.appendChild(option);
+        }
+        count.textContent = matches.length > shown.length ? `${shown.length} von ${matches.length} Treffern – Suche verfeinern.` : `${matches.length} Treffer.`;
+      }
+      function open() {
+        render(hidden.value ? "" : search.value);
+        panel.hidden = false; search.setAttribute("aria-expanded", "true");
+      }
+      search.addEventListener("focus", open);
+      search.addEventListener("click", () => { if (panel.hidden) open(); });
+      search.addEventListener("input", () => {
+        hidden.value = "";
+        search.setCustomValidity(search.value.trim() ? "Bitte eine Sprache aus der Liste auswählen." : "");
+        render(search.value);
+        panel.hidden = false; search.setAttribute("aria-expanded", "true");
+      });
+      search.addEventListener("keydown", event => {
+        if (event.key === "Escape") {
+          search.value = selectedLabel(); hidden.value = selected; search.setCustomValidity(""); close();
+        } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          if (panel.hidden) open();
+          if (!shown.length) return;
+          active = event.key === "ArrowDown" ? Math.min(active + 1, shown.length - 1) : Math.max(active - 1, 0);
+          [...list.children].forEach((option, index) => {
+            option.classList.toggle("active", index === active);
+            option.setAttribute("aria-selected", index === active ? "true" : "false");
+          });
+          const option = list.children[active];
+          search.setAttribute("aria-activedescendant", option.id); option.scrollIntoView({block: "nearest"});
+        } else if (event.key === "Enter" && !panel.hidden) {
+          event.preventDefault();
+          if (active >= 0) choose(shown[active]);
+          else if (hidden.value) close();
+          else if (shown.length) choose(shown[0]);
+        }
+      });
+      toggle.addEventListener("mousedown", event => event.preventDefault());
+      toggle.addEventListener("click", () => {
+        const wasOpen = !panel.hidden; search.focus();
+        if (wasOpen) close(); else open();
+      });
+      wrapper.addEventListener("focusout", event => { if (!wrapper.contains(event.relatedTarget)) close(); });
+      hidden.value = selected; search.value = selectedLabel();
+      caption.htmlFor = `language-${pickerIndex}`;
+      search.id = caption.htmlFor;
+      panel.append(list, count); box.append(search, toggle, panel); wrapper.append(caption, box, hidden);
+      return wrapper;
+    }
+    function addGroup(group = {name: "", channels: []}) {
+      const box = el("fieldset"), legend = el("legend", "Übersetzungsgruppe");
+      box.appendChild(legend);
+      const name = input("Gruppenname", group.name, "z. B. chat");
+      name.querySelector("input").className = "group-name";
+      box.appendChild(name);
+      const channelList = el("div");
+      function updateChannels() {
+        const rows = [...channelList.querySelectorAll(".channel")];
+        rows.forEach((row, index) => {
+          const number = index + 1, required = index < 2;
+          row.querySelector(".channel-picker label").firstChild.textContent = `Channel ${number}${required ? "" : " (optional)"}`;
+          row.querySelector(".channel-id").required = required;
+          row.querySelector(".language-picker input[role='combobox']").required = required;
+          const remove = row.querySelector(".remove-channel");
+          remove.disabled = rows.length <= 2;
+          remove.setAttribute("aria-label", `Channel ${number} entfernen`);
+        });
+      }
+      function addChannel(channel = {}) {
+        const row = el("div");
+        row.className = "row channel";
+        const id = channelSelect("Channel", channel.id, false);
+        const language = languageSelect(channel.language, false);
+        const remove = el("button", "Channel entfernen");
+        remove.type = "button"; remove.className = "secondary remove-channel";
+        remove.onclick = () => { row.remove(); updateChannels(); };
+        row.append(id, language, remove); channelList.appendChild(row); updateChannels();
+      }
+      const initialChannels = group.channels.length ? group.channels : [{}, {}];
+      initialChannels.forEach(addChannel);
+      const add = el("button", "+ Channel hinzufügen");
+      add.type = "button"; add.className = "secondary"; add.onclick = () => addChannel();
+      const remove = el("button", "Gruppe entfernen");
+      remove.type = "button"; remove.className = "secondary"; remove.onclick = () => box.remove();
+      box.append(channelList, add, remove); groups.appendChild(box);
+    }
+    async function request(path = "/api/settings", options = {}) {
+      const response = await fetch(path, {...options, headers: {"X-UI-Token": token, "Content-Type": "application/json"}});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error);
+      return result;
+    }
+    async function loadChannels() {
+      const button = document.querySelector("#load-channels");
+      button.disabled = true; channelStatus.className = ""; channelStatus.textContent = "Discord-Channels werden geladen …";
+      try {
+        const data = await request("/api/channels", {method: "POST", body: "{}"});
+        servers = data.servers; channelsLoaded = true;
+        groups.querySelectorAll(".channel-id").forEach(select => updateChannelOptions(select, select.value));
+        const count = servers.reduce((total, server) => total + server.channels.length, 0);
+        channelStatus.textContent = count ? `${count} sichtbare Text-Channels geladen.` : "Keine sichtbaren Text-Channels gefunden. Prüfe Servereinladung und Channel-Berechtigungen.";
+        channelStatus.className = count ? "success" : "error";
+      } catch (error) { channelStatus.textContent = error.message; channelStatus.className = "error"; }
+      finally { button.disabled = false; }
+    }
+    document.querySelector("#load-channels").onclick = loadChannels;
+    document.querySelector("#add-group").onclick = () => addGroup();
+    document.querySelector("#form").onsubmit = async event => {
+      event.preventDefault();
+      status.textContent = "Speichere …"; status.className = "";
+      const data = {
+        groups: [...groups.children].map(box => ({
+          name: box.querySelector(".group-name").value,
+          channels: [...box.querySelectorAll(".channel")].map(row => ({
+            id: row.querySelector(".channel-id").value,
+            language: row.querySelector(".language").value
+          }))
+        }))
+      };
+      try {
+        const result = await request("/api/settings", {method: "POST", body: JSON.stringify(data)});
+        status.textContent = result.message; status.className = "success";
+      } catch (error) { status.textContent = error.message; status.className = "error"; }
+    };
+    Promise.all([request(), request("/api/languages")]).then(([data, languageData]) => {
+      languages = languageData.languages;
+      data.groups.forEach(addGroup);
+      document.querySelector("#add-group").disabled = false;
+      document.querySelector("#save").disabled = false;
+      loadChannels();
+    }).catch(error => { status.textContent = error.message; status.className = "error"; });
+  </script>
+</body>
+</html>

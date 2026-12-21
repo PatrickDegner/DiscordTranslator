@@ -1,16 +1,63 @@
-# Discord Channel Translator
+# Discord Translator
 
-A Discord bot that translates messages locally with Argos Translate between
-configured Discord channel groups.
+Translate conversations between Discord text channels with the Gemini API.
+Choose channels and languages in a local browser UI; keep credentials and model
+names in `.env`.
+
+> **Current provider:** Gemini through Google AI Studio. Google Cloud
+> Translation is not currently integrated.
+
+![Configuration UI showing an example channel group](docs/configuration-ui.png)
+
+*The local configuration UI, shown with example channels.*
+
+## Features
+
+- **Channel groups:** Connect two or more channels; messages are translated to
+  every other channel in the group. Separate groups stay independent.
+- **Local configuration UI:** Discover visible Discord channels, search a list
+  of 30 common languages, and add channels with **+ Channel hinzufügen**.
+- **Conversation sync:** Forward attachments, mirror reactions, and propagate
+  edits and deletions. Replies include a quoted excerpt of the original.
+- **Fewer Gemini requests:** Skip translation for emoji-only, link-only,
+  numeric-only, and other non-text messages. Recognized links, Discord markup,
+  and formatted code are preserved outside translation requests.
+- **Retries:** Retry temporary Gemini 503 errors, optionally using a fallback
+  model, and queue Discord 429 responses that escape discord.py's own retries.
 
 ## Requirements
 
 - Python 3.10 or newer
-- A Discord application/bot with access to all configured channels
+- A Discord bot invited to the server with access to the selected channels
+- A [Google AI Studio API key](https://aistudio.google.com/apikey) and access
+  to a Gemini model that supports text generation
+- Internet access for Discord and Gemini
 
-## Setup on Debian
+## Quick start
 
-Install Python and venv support, then create and activate the environment:
+### 1. Create a Python environment
+
+Run these commands from the project directory.
+
+<details>
+<summary>Windows (PowerShell)</summary>
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+If you don't already have a `.env` file:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+</details>
+
+<details>
+<summary>Debian / Linux</summary>
 
 ```bash
 sudo apt update
@@ -20,123 +67,174 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-Copy `.env.example` to `.env` and set the bot token and channel settings:
+If you don't already have a `.env` file:
 
 ```bash
 cp .env.example .env
-nano .env
 ```
 
-Keep `.env` private and do not commit it.
+</details>
 
-## Setup on Windows
+### 2. Configure credentials and models
 
-From PowerShell, create and activate a virtual environment:
-
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-Copy-Item .env.example .env
-```
-
-Edit `.env` to set the bot token and channel settings.
-
-## Configure channel groups
-
-- `DISCORD_BOT_TOKEN`: the bot token from the Discord Developer Portal
-- `CHANNEL_A_ID`: ID of the first channel
-- `CHANNEL_A_LANGUAGE`: language used in channel A (for example, `ru`)
-- `CHANNEL_B_ID`: ID of the second channel
-- `CHANNEL_B_LANGUAGE`: language used in channel B (for example, `en`)
-- `CHANNEL_C_ID` and `CHANNEL_C_LANGUAGE`: optional third channel. Leave both
-  blank if unused.
-
-The existing `CHANNEL_A/B/C` variables create one group: each configured
-channel translates to every other channel in that group. For three channels
-this creates six language directions.
-
-To configure multiple independent pairs, set `TRANSLATION_GROUPS` to a
-comma-separated list of group names and use `<GROUP>_CHANNEL_A_ID`,
-`<GROUP>_CHANNEL_A_LANGUAGE`, and corresponding `B` variables for each group.
-Group names are case-insensitive in the environment variable names. For
-example:
+Edit `.env`:
 
 ```dotenv
-TRANSLATION_GROUPS=chat,important
-CHAT_CHANNEL_A_ID=111111111111111111
-CHAT_CHANNEL_A_LANGUAGE=ru
-CHAT_CHANNEL_B_ID=222222222222222222
-CHAT_CHANNEL_B_LANGUAGE=en
-IMPORTANT_CHANNEL_A_ID=333333333333333333
-IMPORTANT_CHANNEL_A_LANGUAGE=ru
-IMPORTANT_CHANNEL_B_ID=444444444444444444
-IMPORTANT_CHANNEL_B_LANGUAGE=en
+DISCORD_BOT_TOKEN=your-discord-bot-token
+GEMINI_API_KEY=your-google-ai-studio-api-key
+GEMINI_MODEL=gemini-helium
+GEMINI_FALLBACK_MODEL=
 ```
 
-In this example, `chat-ru` only translates to `chat-en`, and `important-ru`
-only translates to `important-en`. The `A/B/C` channel definitions can also be
-used inside each group; `C` is optional and receives translations from both
-other channels. Each channel ID must be unique across all groups. When
-`TRANSLATION_GROUPS` is set, the legacy unprefixed `CHANNEL_A/B/C` settings are
-ignored.
+Choose a model available to your API key. The fallback is optional; if set, it
+must be a different model available to the same key. Check
+[Google's model list](https://ai.google.dev/gemini-api/docs/models) for model
+IDs and availability.
 
-In the Discord Developer Portal, enable **Message Content Intent** for the bot.
-Invite it to the server with permission to view and read history in each
-configured channel, send messages in each destination channel, and add
-reactions. **Manage Webhooks** lets the bot post ordinary translations with
-the original sender's name and avatar. Replies use the same webhook identity
-and include a quoted excerpt of the replied-to message; Discord webhooks cannot
-create a native reply bar.
-Manage Messages is only needed if the bot must delete an original user message
-when a translated copy is deleted. Keep `.env` private.
+| Variable | Purpose |
+| --- | --- |
+| `DISCORD_BOT_TOKEN` | Discord bot token; required. |
+| `GEMINI_API_KEY` | Google AI Studio API key; required. |
+| `GEMINI_MODEL` | Primary model ID. Defaults to `gemini-helium` if unset. |
+| `GEMINI_FALLBACK_MODEL` | Optional fallback model ID for repeated HTTP 503 responses. |
+| `MESSAGE_STORE_PATH` | Optional SQLite path; defaults to `translator_state.sqlite3`. |
 
-## Install translation models
+Existing process environment variables override `.env`. The UI does not
+display or change credentials, model names, or the database path.
 
-Argos Translate needs a local model for the configured language direction.
-With the virtual environment activated, install the models once:
+> **Keep `.env` private.** It stores the bot token and API key unencrypted.
+> Never commit, share, or paste them into logs or support requests.
+
+### 3. Set up the Discord bot
+
+In the [Discord Developer Portal](https://discord.com/developers/applications),
+create a bot, enable **Message Content Intent**, and invite it to your server.
+Give it access to all channels you want to connect:
+
+| Permission | Purpose |
+| --- | --- |
+| View Channel | Discover and access configured channels. |
+| Read Message History | Fetch messages for replies and synchronization. |
+| Send Messages | Post translated messages. |
+| Attach Files | Forward uploaded files and GIFs. |
+| Add Reactions | Mirror reactions. |
+| Manage Webhooks | Optional: post with the original author's name and avatar. |
+| Manage Messages | Optional: delete an original user message when a tracked copy is deleted elsewhere. |
+
+Without **Manage Webhooks**, translations are sent as the bot instead.
+
+### 4. Choose channels and languages
+
+Start the configuration UI:
 
 ```bash
-argospm update
-argospm install translate-ru_en
-argospm install translate-en_ru
-argospm install translate-en_de
-argospm install translate-de_en
+python config_ui.py
 ```
 
-The bot prefers a direct installed model and can fall back to one intermediate
-language. For Russian, English, and German, the four models below provide all
-six directions by routing Russian↔German through English. Install direct
-Russian↔German models instead if you prefer. Model downloads require internet
-access; translations run locally afterward.
+1. Open the URL printed in the terminal if it doesn't open automatically.
+2. The UI loads visible text channels. Use **Discord-Channels laden** to refresh.
+3. Give the group a unique name starting with an ASCII letter; use only ASCII
+   letters, numbers, and underscores.
+4. Select at least two channels and a language for each. Search by German or
+   English name or language code inside the dropdown.
+5. Use **+ Channel hinzufügen** for additional channels or **Gruppe hinzufügen**
+   for another independent group. A channel can belong to only one group.
+6. Select **Einstellungen speichern**. Restart the bot after any changes.
 
-## Run
+The UI listens only on `127.0.0.1`, uses a per-run access token, and writes
+channel groups to `settings.json`. Don't share the UI URL. Closing the UI does
+not stop a running bot.
 
-With the virtual environment activated:
+### 5. Start the bot
+
+In another terminal with the environment activated (or after stopping the UI
+with `Ctrl+C`):
 
 ```bash
 python main.py
 ```
 
+Leave it running to translate messages. Press `Ctrl+C` in its terminal to stop
+it. The configuration UI and bot are separate processes.
+
+## How translation works
+
+Each channel has a configured language. A message in one channel is translated
+to the language of every other channel in its group. Routes with the same
+source and target language forward text without a Gemini request.
+
+The bot ignores messages from bots. It forwards uploaded attachments and GIFs,
+preserves source links for Discord previews, and forwards an embed-only image
+URL when no source link or attachment is available.
+
+Messages consisting only of links, emoji, numbers, punctuation, Discord
+mentions or timestamps, or backtick-formatted code are forwarded without a
+Gemini request. Recognized HTTP(S) URLs, custom Discord emoji, mentions,
+timestamps, and backtick-formatted code stay outside requests even when mixed
+with text. Standard emoji and numbers accompanying text may be sent with that
+text.
+
+This filter is heuristic, not language detection: unformatted code or other
+non-chat content containing letters can still be sent. A message can require
+multiple requests when it contains separate text segments or has multiple
+destination languages. Check Google's privacy terms and pricing before use.
+
+Reactions are mirrored through Discord without a Gemini request. Translated
+replies include a plain-text quote rather than a native Discord reply bar.
+Message associations are stored in SQLite so edits, reactions, and deletions
+can continue to synchronize after a restart. Deleting any tracked message
+removes the rest of its group when permissions allow.
+
+## Retries and limits
+
+| Situation | Behavior |
+| --- | --- |
+| Discord HTTP 429 | discord.py normally handles the limit. If a 429 reaches the bot, the affected request stays in an in-memory queue and retries until success or a different error. It waits at least 15 seconds, or longer if Discord specifies a longer delay. |
+| Gemini HTTP 503 | Up to three attempts per model, with approximately 2- and 4-second waits plus jitter. After three primary-model 503s, the optional fallback gets up to three attempts. |
+| Other Gemini errors | Errors such as HTTP 429 and network timeouts are not retried and do not trigger the fallback. |
+
+If all Gemini attempts fail, the translation is logged as failed and is not
+delivered. Each new translation starts with the primary model. Other
+translations wait while Gemini is retrying, and each request uses a 60-second
+network timeout.
+
+A Discord-rate-limited destination does not block delivery to other destination
+channels, although edits and deletions can wait for queued deliveries. Pending
+requests are in memory and are lost when the bot stops or restarts.
+
+## Troubleshooting
+
+| Problem | What to check |
+| --- | --- |
+| Channel missing in the UI | Confirm the bot is invited and can **View Channel**, then select **Discord-Channels laden**. Previously saved but invisible channels remain marked in the UI. |
+| Gemini HTTP 404 | Check the model ID, API version support, and model availability to your key. Environment variables override `.env`. |
+| Gemini HTTP 503 | The service reported that it was unavailable. The bot retries and can switch to the configured fallback; both models may still fail. |
+| Gemini HTTP 429 | Check the Gemini project's quota and rate limits. This is separate from the Discord 429 queue. |
+| Voice dependency warnings | PyNaCl and davey are for voice support; this text bot does not require voice. |
+| Bot does not see message text | Enable **Message Content Intent** and verify channel permissions. |
+
+## Files and existing configurations
+
+| File | Contents |
+| --- | --- |
+| `.env` | Private credentials and model settings. |
+| `settings.json` | Channel groups saved by the UI. |
+| `translator_state.sqlite3` | Message and reaction associations; the path can be changed with `MESSAGE_STORE_PATH`. |
+| `.env.example` | Template for a new `.env` file. |
+
+Restrict access to configuration and database files. The default private files
+are ignored by Git; if you use a custom database path, ensure it is not
+committed.
+
+Existing channel settings in `.env` remain usable until the first UI save.
+The UI loads them for migration; after saving, `settings.json` takes precedence.
+The old channel variables are left unchanged and can be removed manually.
+Previously saved languages outside the current dropdown remain configured.
+
 ## Tests
 
-Run the test suite from the project folder with the virtual environment active:
+With the virtual environment activated, run:
 
 ```bash
 python -m unittest discover -s tests -v
 ```
-
-The bot ignores its own messages and messages from other bots. Uploaded images
-and GIFs are copied as attachments. Source links are preserved so Discord can
-generate their previews; the bot avoids reposting embed image and thumbnail
-URLs separately. Embed-only media without a source link or attachment forwards
-one image URL. Custom Discord emoji codes and URLs are preserved while
-surrounding text is translated.
-Replies include a quoted excerpt of the referenced message, and the translated
-reply is posted under the person who wrote it. The quote is plain message text,
-not a native Discord reply bar.
-Reactions are mirrored, and edits and deletions propagate to copies made by
-this bot. Deleting any tracked copy removes the rest of its message group;
-deleting an original user message from another channel requires Manage Messages
-there. Message associations are saved in `translator_state.sqlite3` so these
-actions can continue after a restart. No translation API key is needed.
