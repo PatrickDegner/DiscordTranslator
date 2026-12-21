@@ -9,6 +9,7 @@ import threading
 import unittest
 from types import SimpleNamespace
 from http.cookies import SimpleCookie
+import urllib.error
 import urllib.parse
 from unittest.mock import AsyncMock, patch
 
@@ -250,6 +251,25 @@ class DiscordOAuthTests(unittest.TestCase):
         user_request = urlopen.call_args_list[1].args[0]
         self.assertEqual(user_request.full_url, "https://discord.com/api/users/@me")
         self.assertEqual(user_request.get_header("Authorization"), "Bearer oauth-access")
+
+    def test_reports_http_status_for_token_exchange_failure(self) -> None:
+        error = urllib.error.HTTPError(
+            "https://discord.com/api/oauth2/token",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"error":"invalid_grant"}'),
+        )
+        with patch("config_ui.urllib.request.urlopen", side_effect=error):
+            with self.assertRaisesRegex(
+                RuntimeError, "token exchange failed \\(HTTP 400\\)"
+            ):
+                discord_oauth_user_id(
+                    "authorization-code",
+                    client_id="application-id",
+                    client_secret="client-secret",
+                    redirect_uri="https://admin.example.test/oauth/callback",
+                )
 
     def test_rejects_malformed_token_response(self) -> None:
         with patch(

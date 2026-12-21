@@ -80,8 +80,11 @@ def discord_oauth_user_id(
         with urllib.request.urlopen(token_request, timeout=15) as response:
             token_result = json.loads(response.read(65536))
     except urllib.error.HTTPError as exc:
+        status = exc.code
         exc.close()
-        raise RuntimeError("Discord OAuth token exchange failed.") from None
+        raise RuntimeError(
+            f"Discord OAuth token exchange failed (HTTP {status})."
+        ) from None
     except (
         urllib.error.URLError,
         TimeoutError,
