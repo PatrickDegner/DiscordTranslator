@@ -176,10 +176,10 @@ Without **Manage Webhooks**, translations are sent as the bot instead.
 
 ### 4. Choose channels and languages
 
-Start the configuration UI:
+For initial setup, start the configuration UI on its own:
 
 ```bash
-python config_ui.py
+python -m web.config_ui
 ```
 
 1. Open the admin website URL printed in the terminal.
@@ -194,19 +194,22 @@ python config_ui.py
 
 The UI listens on `ADMIN_WEB_HOST:ADMIN_WEB_PORT`, requires the configured
 Discord owner or an owner-approved user to sign in, and writes channel groups
-to `settings.json`. Closing the UI does not stop a running bot.
+to `settings.json`. Stop the standalone UI with `Ctrl+C` before starting the bot,
+so both processes do not try to use the same port.
 
 ### 5. Start the bot
 
-In another terminal with the environment activated (or after stopping the UI
-with `Ctrl+C`):
+With the environment activated:
 
 ```bash
 python main.py
 ```
 
-Leave it running to translate messages. Press `Ctrl+C` in its terminal to stop
-it. The configuration UI and bot are separate processes.
+When OAuth is configured, this also starts the admin website at the configured
+host and port. Leave it running to translate messages; press `Ctrl+C` to stop
+both the bot and website. If OAuth is blank, only the bot starts. Incomplete or
+invalid website settings, or a port already in use, prevent startup and report
+an error. Restart the bot after changing channel settings.
 
 ## How translation works
 

@@ -4,9 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Discord Translator – Einstellungen</title>
+  <link rel="icon" type="image/jpeg" href="/logo.jpg">
   <style>
     :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #10131d; color: #eef0ff; }
     body { max-width: 860px; margin: 0 auto; padding: 2rem 1rem 5rem; }
+    .branding { display: flex; align-items: center; gap: 1rem; }
+    .branding img { width: 72px; height: 72px; border-radius: 50%; }
     h1 { margin-bottom: .3rem; } h2 { margin-top: 0; font-size: 1.15rem; }
     p, small { color: #b6bed6; line-height: 1.5; }
     .panel, fieldset { background: #1b2030; border: 1px solid #343d55; border-radius: 12px; padding: 1.3rem; margin: 1rem 0; }
@@ -39,7 +42,10 @@
   </style>
 </head>
 <body>
-  <h1>Discord Translator</h1>
+  <div class="branding">
+    <img src="/logo.jpg" alt="Discord Translator Logo" width="72" height="72">
+    <h1>Discord Translator</h1>
+  </div>
   <p>Channel-Gruppen konfigurieren. Änderungen gelten nach einem Neustart des Bots.</p>
   <button type="button" class="secondary" id="logout">Abmelden</button>
   <form id="form">

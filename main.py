@@ -7,6 +7,7 @@ import os
 import random
 import re
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -1478,8 +1479,36 @@ async def run_bot() -> None:
             store.close()
 
 
+async def run_application() -> None:
+    from web.config_ui import ConfigServer, DISCORD_OAUTH_SETTINGS, ENV_PATH, effective_web_settings
+
+    settings = effective_web_settings(ENV_PATH)
+    if not any(settings.get(key, "").strip() for key in DISCORD_OAUTH_SETTINGS):
+        logger.info("Discord OAuth is not configured; the admin website is disabled.")
+        await run_bot()
+        return
+
+    try:
+        server = ConfigServer()
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Could not start admin website: {exc}") from exc
+
+    with server:
+        thread = threading.Thread(target=server.serve_forever, name="admin-website", daemon=True)
+        thread.start()
+        logger.info(
+            "Admin website listening on %s:%s. Open %s/",
+            server.server_address[0], server.server_port, server.public_origin,
+        )
+        try:
+            await run_bot()
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 if __name__ == "__main__":
     try:
-        asyncio.run(run_bot())
+        asyncio.run(run_application())
     except (ValueError, discord.LoginFailure) as exc:
         raise SystemExit(str(exc)) from exc
