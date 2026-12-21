@@ -36,6 +36,7 @@
 <body>
   <h1>Discord Translator</h1>
   <p>Channel-Gruppen konfigurieren. Änderungen gelten nach einem Neustart des Bots.</p>
+  <button type="button" class="secondary" id="logout">Abmelden</button>
   <form id="form">
     <section class="panel">
       <h2>Channel-Gruppen</h2>
@@ -49,9 +50,6 @@
     <p id="status" role="status" aria-live="polite"></p>
   </form>
   <script>
-    const token = location.hash.slice(1) || sessionStorage.getItem("translator-ui-token") || "";
-    if (token) sessionStorage.setItem("translator-ui-token", token);
-    history.replaceState(null, "", "/");
     const groups = document.querySelector("#groups");
     const status = document.querySelector("#status");
     const channelStatus = document.querySelector("#channel-status");
@@ -227,11 +225,20 @@
       box.append(channelList, add, remove); groups.appendChild(box);
     }
     async function request(path = "/api/settings", options = {}) {
-      const response = await fetch(path, {...options, headers: {"X-UI-Token": token, "Content-Type": "application/json"}});
+      const headers = new Headers(options.headers || {});
+      headers.set("Content-Type", "application/json");
+      const response = await fetch(path, {...options, headers, credentials: "same-origin"});
       const result = await response.json();
+      if (response.status === 401) location.assign("/login");
       if (!response.ok) throw new Error(result.error);
       return result;
     }
+    document.querySelector("#logout").onclick = async () => {
+      try {
+        await request("/logout", {method: "POST"});
+        location.replace("/logged-out");
+      } catch (error) { status.textContent = error.message; status.className = "error"; }
+    };
     async function loadChannels() {
       const button = document.querySelector("#load-channels");
       button.disabled = true; channelStatus.className = ""; channelStatus.textContent = "Discord-Channels werden geladen …";
