@@ -3,6 +3,8 @@ import http.client
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -11,12 +13,13 @@ from http.cookies import SimpleCookie
 import urllib.parse
 from unittest.mock import AsyncMock, patch
 
-from config_ui import (
-    ADMIN_SESSION_COOKIE, OAUTH_STATE_COOKIE, ConfigServer, available_languages,
+from web.config_ui import (
+    ADMIN_SESSION_COOKIE, DISCORD_OAUTH_SETTINGS, ENV_PATH, HTML_PATH, LOGO_PATH,
+    OAUTH_STATE_COOKIE, ConfigServer, available_languages,
     discover_channels, discord_oauth_user, effective_web_settings, public_settings,
     read_settings, save_admin_web_users, save_settings,
 )
-from main import build_group_translation_routes, load_channel_groups
+from main import build_group_translation_routes, load_channel_groups, run_application
 
 
 def example_settings() -> dict:
@@ -43,6 +46,24 @@ def write_oauth_settings(path: Path, owner_id: str = "456") -> None:
 
 
 class ConfigTests(unittest.TestCase):
+    def test_website_assets_and_configuration_paths(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        self.assertEqual(ENV_PATH, root / ".env")
+        self.assertEqual(HTML_PATH, root / "web" / "config_ui.html")
+        self.assertEqual(LOGO_PATH, root / "web" / "Translate.jpg")
+        self.assertTrue(HTML_PATH.is_file())
+        self.assertTrue(LOGO_PATH.is_file())
+
+    def test_standalone_module_starts_without_import_errors(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        env = {**os.environ, **{key: "" for key in DISCORD_OAUTH_SETTINGS}}
+        result = subprocess.run(
+            [sys.executable, "-m", "web.config_ui"],
+            cwd=root, env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Discord OAuth is not configured", result.stderr)
+
     def test_roundtrip_does_not_change_env_or_save_other_settings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ".env"
@@ -275,7 +296,7 @@ class DiscordOAuthTests(unittest.IsolatedAsyncioTestCase):
             session_options.update(kwargs)
             return FakeOAuthSession(responses, requests, **kwargs)
 
-        with patch("config_ui.aiohttp.ClientSession", side_effect=create_session):
+        with patch("web.config_ui.aiohttp.ClientSession", side_effect=create_session):
             user = await discord_oauth_user(
                 "authorization-code",
                 client_id="application-id",
@@ -314,7 +335,7 @@ class DiscordOAuthTests(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         with patch(
-            "config_ui.aiohttp.ClientSession",
+            "web.config_ui.aiohttp.ClientSession",
             side_effect=lambda **kwargs: FakeOAuthSession(responses, [], **kwargs),
         ):
             with self.assertRaisesRegex(
@@ -333,7 +354,7 @@ class DiscordOAuthTests(unittest.IsolatedAsyncioTestCase):
             FakeOAuthResponse(200, {"access_token": "oauth-access", "token_type": []}),
         ]
         with patch(
-            "config_ui.aiohttp.ClientSession",
+            "web.config_ui.aiohttp.ClientSession",
             side_effect=lambda **kwargs: FakeOAuthSession(responses, [], **kwargs),
         ):
             with self.assertRaisesRegex(RuntimeError, "invalid token response"):
@@ -385,11 +406,94 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             async def close(self) -> None:
                 self.closed.set()
 
-        with patch("config_ui.discord.Client", FakeClient):
+        with patch("web.config_ui.discord.Client", FakeClient):
             servers = await discover_channels("test-token")
         self.assertEqual(servers, [{"id": "1", "name": "Server", "channels": [
             {"id": "10", "name": "channel-10", "category": "General"},
         ]}])
+
+
+class ApplicationStartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unconfigured_website_does_not_prevent_bot_start(self) -> None:
+        with patch("web.config_ui.effective_web_settings", return_value={}), \
+             patch("web.config_ui.ConfigServer") as server, \
+             patch("main.run_bot", new_callable=AsyncMock) as bot:
+            await run_application()
+        server.assert_not_called()
+        bot.assert_awaited_once()
+
+    async def test_incomplete_website_configuration_prevents_bot_start(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            env_path.write_text("DISCORD_OAUTH_CLIENT_ID=123\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True), \
+                 patch("web.config_ui.ENV_PATH", env_path), \
+                 patch("web.config_ui.ConfigServer", side_effect=lambda: ConfigServer(env_path, port=0)), \
+                 patch("main.run_bot", new_callable=AsyncMock) as bot:
+                with self.assertRaisesRegex(ValueError, "Discord OAuth configuration is incomplete"):
+                    await run_application()
+            bot.assert_not_awaited()
+
+    async def test_website_bind_failure_prevents_bot_start(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            write_oauth_settings(env_path)
+            with patch.dict(os.environ, {}, clear=True), \
+                 patch("web.config_ui.ENV_PATH", env_path), \
+                 patch("web.config_ui.ConfigServer", side_effect=OSError("address in use")), \
+                 patch("main.run_bot", new_callable=AsyncMock) as bot:
+                with self.assertRaisesRegex(ValueError, "Could not start admin website.*address in use"):
+                    await run_application()
+            bot.assert_not_awaited()
+
+    async def test_website_closes_when_bot_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            write_oauth_settings(env_path)
+            with patch.dict(os.environ, {}, clear=True):
+                server = ConfigServer(env_path, port=0)
+                with patch("web.config_ui.ENV_PATH", env_path), \
+                     patch("web.config_ui.ConfigServer", return_value=server), \
+                     patch("main.run_bot", new_callable=AsyncMock, side_effect=ValueError("bot failed")):
+                    with self.assertRaisesRegex(ValueError, "bot failed"):
+                        await run_application()
+                self.assertEqual(server.fileno(), -1)
+
+    async def test_website_is_available_while_bot_runs_and_closes_on_cancellation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            write_oauth_settings(env_path)
+            started = asyncio.Event()
+
+            async def bot() -> None:
+                started.set()
+                await asyncio.Event().wait()
+
+            with patch.dict(os.environ, {}, clear=True):
+                server = ConfigServer(env_path, port=0)
+                with patch("web.config_ui.ENV_PATH", env_path), \
+                     patch("web.config_ui.ConfigServer", return_value=server), \
+                     patch("main.run_bot", side_effect=bot):
+                    task = asyncio.create_task(run_application())
+                    try:
+                        await asyncio.wait_for(started.wait(), timeout=5)
+
+                        def get_login_status() -> int:
+                            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                            try:
+                                conn.request("GET", "/login", headers={"Host": "admin.example.test"})
+                                response = conn.getresponse()
+                                response.read()
+                                return response.status
+                            finally:
+                                conn.close()
+
+                        self.assertEqual(await asyncio.to_thread(get_login_status), 302)
+                    finally:
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                self.assertEqual(server.fileno(), -1)
 
 
 class HttpTests(unittest.TestCase):
@@ -413,6 +517,17 @@ class HttpTests(unittest.TestCase):
                     conn.request("GET", "/api/settings", headers={"Host": host})
                     response = conn.getresponse()
                     self.assertEqual(response.status, 401)
+                    response.read()
+
+                    for path in ("/logo.jpg", "/favicon.ico"):
+                        conn.request("GET", path, headers={"Host": host})
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(response.getheader("Content-Type"), "image/jpeg")
+                        self.assertEqual(response.read(), LOGO_PATH.read_bytes())
+                    conn.request("GET", "/logo.jpg", headers={"Host": "attacker.example"})
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 403)
                     response.read()
 
                     conn.request("GET", "/", headers={"Host": host})
@@ -444,7 +559,7 @@ class HttpTests(unittest.TestCase):
                         "iss": "https://discord.com",
                     })
                     with patch(
-                        "config_ui.discord_oauth_user",
+                        "web.config_ui.discord_oauth_user",
                         new_callable=AsyncMock,
                         return_value={"id": "456", "name": "Owner"},
                     ):
@@ -474,7 +589,9 @@ class HttpTests(unittest.TestCase):
                     conn.request("GET", "/", headers=headers)
                     response = conn.getresponse()
                     self.assertEqual(response.status, 200)
-                    response.read()
+                    page = response.read().decode("utf-8")
+                    self.assertIn('<link rel="icon" type="image/jpeg" href="/logo.jpg">', page)
+                    self.assertIn('<img src="/logo.jpg"', page)
                     conn.request("GET", "/api/settings", headers=headers)
                     response = conn.getresponse()
                     self.assertEqual(response.status, 200)
@@ -532,7 +649,7 @@ class HttpTests(unittest.TestCase):
                     self.assertEqual(response.status, 200)
                     response.read()
 
-                    with patch("config_ui.discover_channels", new_callable=AsyncMock) as discover:
+                    with patch("web.config_ui.discover_channels", new_callable=AsyncMock) as discover:
                         discover.return_value = [{"name": "server", "channels": []}]
                         with patch.dict(os.environ, {}, clear=True):
                             conn.request(
@@ -584,7 +701,7 @@ class HttpTests(unittest.TestCase):
                         "state": state,
                         "iss": "https://discord.com",
                     })
-                    with patch("config_ui.discord_oauth_user", new_callable=AsyncMock) as exchange:
+                    with patch("web.config_ui.discord_oauth_user", new_callable=AsyncMock) as exchange:
                         conn.request(
                             "GET",
                             callback,
@@ -603,7 +720,7 @@ class HttpTests(unittest.TestCase):
                         "state": state,
                         "iss": "https://attacker.example",
                     })
-                    with patch("config_ui.discord_oauth_user", new_callable=AsyncMock) as exchange:
+                    with patch("web.config_ui.discord_oauth_user", new_callable=AsyncMock) as exchange:
                         conn.request(
                             "GET",
                             invalid_issuer_callback,
@@ -618,7 +735,7 @@ class HttpTests(unittest.TestCase):
                         exchange.assert_not_called()
 
                     with patch(
-                        "config_ui.discord_oauth_user",
+                        "web.config_ui.discord_oauth_user",
                         new_callable=AsyncMock,
                         return_value={"id": "999", "name": "Not owner"},
                     ):
@@ -682,7 +799,7 @@ class HttpTests(unittest.TestCase):
                         "iss": "https://discord.com",
                     })
                     with patch(
-                        "config_ui.discord_oauth_user",
+                        "web.config_ui.discord_oauth_user",
                         new_callable=AsyncMock,
                         return_value={"id": "999", "name": "Helper"},
                     ):
@@ -740,7 +857,7 @@ class HttpTests(unittest.TestCase):
                         "iss": "https://discord.com",
                     })
                     with patch(
-                        "config_ui.discord_oauth_user",
+                        "web.config_ui.discord_oauth_user",
                         new_callable=AsyncMock,
                         return_value={"id": "456", "name": "Owner"},
                     ):

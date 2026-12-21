@@ -23,9 +23,11 @@ from dotenv import dotenv_values
 from main import channel_groups_from_ui
 
 
-ROOT = Path(__file__).resolve().parent
+WEB_ROOT = Path(__file__).resolve().parent
+ROOT = WEB_ROOT.parent
 ENV_PATH = ROOT / ".env"
-HTML_PATH = ROOT / "config_ui.html"
+HTML_PATH = WEB_ROOT / "config_ui.html"
+LOGO_PATH = WEB_ROOT / "Translate.jpg"
 MAX_BODY = 64 * 1024
 ADMIN_WEB_USERS_FILENAME = "admin_web_users.json"
 OAUTH_STATE_TTL_SECONDS = 600
@@ -579,6 +581,19 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 self.begin_oauth()
         elif parsed.path == "/oauth/callback":
             self.finish_oauth(parse_qs(parsed.query, keep_blank_values=True))
+        elif parsed.path in ("/logo.jpg", "/favicon.ico"):
+            try:
+                content = LOGO_PATH.read_bytes()
+            except OSError:
+                logging.exception("Could not read the admin website logo.")
+                self.send_json(500, {"error": "Website-Logo konnte nicht geladen werden."})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.security_headers()
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
         elif parsed.path == "/":
             if not self.authorized():
                 self.send_redirect("/login")
