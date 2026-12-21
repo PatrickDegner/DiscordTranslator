@@ -114,7 +114,7 @@ same key.
 | `DISCORD_OAUTH_CLIENT_ID` | Discord application client ID; required to enable the admin website. |
 | `DISCORD_OAUTH_CLIENT_SECRET` | Discord OAuth client secret; required to enable the admin website. |
 | `DISCORD_OAUTH_REDIRECT_URI` | Exact Discord OAuth callback URI, ending in `/oauth/callback`. |
-| `ADMIN_WEB_OWNER_ID` | Discord user ID allowed to sign in to the admin website. |
+| `ADMIN_WEB_OWNER_ID` | Primary admin Discord user ID; can manage website access. |
 | `ADMIN_WEB_HOST` | Bind address for the website; defaults to `127.0.0.1`. |
 | `ADMIN_WEB_PORT` | Listening port for the website; defaults to `8484`. |
 
@@ -138,10 +138,14 @@ ADMIN_WEB_PORT=8484
 ```
 
 Register the exact redirect URI in the Discord Developer Portal. The website
-requests only the `identify` OAuth scope and permits sign-in only for
-`ADMIN_WEB_OWNER_ID`; other Discord accounts are denied. Leave the OAuth
-settings blank to keep the website disabled. The admin website uses in-memory
-sessions, so restarting it signs out existing sessions.
+requests only the `identify` OAuth scope. `ADMIN_WEB_OWNER_ID` is always
+authorized and can add or remove other Discord user IDs in the website's
+**Website-Zugriff** section. Initially the allowlist is empty, so only the
+primary admin can sign in. Other allowed users can edit the shared channel
+configuration but cannot manage the allowlist. The list is stored in
+`admin_web_users.json`; the primary admin remains configured in `.env`.
+Leave the OAuth settings blank to keep the website disabled. Sessions are
+in-memory, so restarting the website signs out existing sessions.
 
 For a Cloudflare Tunnel running on the same machine, keep
 `ADMIN_WEB_HOST=127.0.0.1` and `ADMIN_WEB_PORT=8484`, and configure the tunnel
@@ -189,8 +193,8 @@ python config_ui.py
 6. Select **Einstellungen speichern**. Restart the bot after any changes.
 
 The UI listens on `ADMIN_WEB_HOST:ADMIN_WEB_PORT`, requires the configured
-Discord owner to sign in, and writes channel groups to `settings.json`. Closing
-the UI does not stop a running bot.
+Discord owner or an owner-approved user to sign in, and writes channel groups
+to `settings.json`. Closing the UI does not stop a running bot.
 
 ### 5. Start the bot
 
@@ -276,6 +280,7 @@ requests are in memory and are lost when the bot stops or restarts.
 | --- | --- |
 | `.env` | Private credentials and model settings. |
 | `settings.json` | Channel groups saved by the UI. |
+| `admin_web_users.json` | Discord user IDs allowed by the primary admin. |
 | `translator_state.sqlite3` | Message and reaction associations; the path can be changed with `MESSAGE_STORE_PATH`. |
 | `.env.example` | Template for a new `.env` file. |
 

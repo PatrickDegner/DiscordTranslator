@@ -7,3 +7,4 @@ translator_state.sqlite3
 translator_state.sqlite3-shm
 translator_state.sqlite3-wal
 settings.json
+admin_web_users.json

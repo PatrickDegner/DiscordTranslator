@@ -10,13 +10,12 @@ import secrets
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+import aiohttp
 import discord
 import pycountry
 from dotenv import dotenv_values
@@ -28,6 +27,7 @@ ROOT = Path(__file__).resolve().parent
 ENV_PATH = ROOT / ".env"
 HTML_PATH = ROOT / "config_ui.html"
 MAX_BODY = 64 * 1024
+ADMIN_WEB_USERS_FILENAME = "admin_web_users.json"
 OAUTH_STATE_TTL_SECONDS = 600
 ADMIN_SESSION_TTL_SECONDS = 8 * 60 * 60
 MAX_PENDING_OAUTH_STATES = 256
@@ -58,90 +58,136 @@ def effective_web_settings(path: Path) -> dict[str, str]:
     return settings
 
 
-def discord_oauth_user_id(
+def normalize_admin_web_users(users: object, owner_id: str) -> dict[str, str]:
+    if not isinstance(users, list):
+        raise ValueError("Die Nutzerliste muss gültige Discord-Benutzer-IDs enthalten.")
+    normalized: dict[str, str] = {}
+    for entry in users:
+        if not isinstance(entry, dict):
+            raise ValueError("Die Nutzerliste muss gültige Discord-Benutzer-IDs enthalten.")
+        raw_id = entry.get("id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+            raise ValueError("Die Nutzerliste muss gültige Discord-Benutzer-IDs enthalten.")
+        user_id = str(raw_id)
+        if not user_id.isascii() or not user_id.isdecimal() or len(user_id) > 20 or int(user_id) <= 0:
+            raise ValueError("Die Nutzerliste muss gültige Discord-Benutzer-IDs enthalten.")
+        user_id = str(int(user_id))
+        if user_id == owner_id:
+            raise ValueError("Die Hauptadmin-ID ist festgelegt und kann hier nicht hinzugefügt werden.")
+        if user_id in normalized:
+            raise ValueError("Die Nutzerliste enthält eine Discord-Benutzer-ID mehrfach.")
+        name = entry.get("name", "")
+        if not isinstance(name, str) or len(name.strip()) > 80:
+            raise ValueError("Die Bezeichnung muss höchstens 80 Zeichen lang sein.")
+        normalized[user_id] = name.strip()
+    return normalized
+
+
+def read_admin_web_users(path: Path, owner_id: str) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError("Die gespeicherte Website-Nutzerliste ist ungültig.") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Die gespeicherte Website-Nutzerliste ist ungültig.")
+    return normalize_admin_web_users(data.get("users"), owner_id)
+
+
+def save_admin_web_users(path: Path, users: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=".translator-users-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(
+                {
+                    "users": [
+                        {"id": user_id, "name": name}
+                        for user_id, name in sorted(users.items(), key=lambda entry: int(entry[0]))
+                    ]
+                },
+                file,
+                ensure_ascii=False,
+                indent=2,
+            )
+            file.write("\n")
+        os.replace(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def safe_discord_error_code(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    code = payload.get("error")
+    if (
+        not isinstance(code, str)
+        or not code
+        or len(code) > 64
+        or not code.isascii()
+        or not code.replace("_", "").replace("-", "").isalnum()
+    ):
+        return None
+    return code
+
+
+async def discord_oauth_user(
     code: str,
     *,
     client_id: str,
     client_secret: str,
     redirect_uri: str,
-) -> str:
-    token_request = urllib.request.Request(
-        "https://discord.com/api/oauth2/token",
-        data=urllib.parse.urlencode({
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": redirect_uri,
-        }).encode("ascii"),
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    )
+) -> dict[str, str]:
+    timeout = aiohttp.ClientTimeout(total=15)
     try:
-        with urllib.request.urlopen(token_request, timeout=15) as response:
-            token_result = json.loads(response.read(65536))
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-        try:
-            error_response = json.loads(exc.read(4096))
-        except (OSError, ValueError):
-            error_response = None
-        error_code = (
-            error_response.get("error")
-            if isinstance(error_response, dict)
-            else None
-        )
-        if (
-            not isinstance(error_code, str)
-            or not error_code
-            or len(error_code) > 64
-            or not error_code.isascii()
-            or not error_code.replace("_", "").replace("-", "").isalnum()
-        ):
-            error_code = None
-        exc.close()
-        detail = f"HTTP {status}"
-        if error_code is not None:
-            detail += f", {error_code}"
-        raise RuntimeError(
-            f"Discord OAuth token exchange failed ({detail})."
-        ) from None
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        OSError,
-        json.JSONDecodeError,
-        UnicodeDecodeError,
-    ):
-        raise RuntimeError("Could not reach Discord OAuth.") from None
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as http:
+            async with http.post(
+                "https://discord.com/api/oauth2/token",
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                },
+            ) as response:
+                if response.status != 200:
+                    try:
+                        error_payload = await response.json(content_type=None)
+                    except (aiohttp.ClientError, ValueError):
+                        error_payload = None
+                    error_code = safe_discord_error_code(error_payload)
+                    detail = f"HTTP {response.status}"
+                    if error_code is not None:
+                        detail += f", {error_code}"
+                    raise RuntimeError(
+                        f"Discord OAuth token exchange failed ({detail})."
+                    )
+                token_result = await response.json()
 
-    token_type = token_result.get("token_type") if isinstance(token_result, dict) else None
-    if (
-        not isinstance(token_result, dict)
-        or not isinstance(token_result.get("access_token"), str)
-        or not token_result["access_token"]
-        or not isinstance(token_type, str)
-        or token_type.casefold() != "bearer"
-    ):
-        raise RuntimeError("Discord OAuth returned an invalid token response.")
+            token_type = token_result.get("token_type") if isinstance(token_result, dict) else None
+            if (
+                not isinstance(token_result, dict)
+                or not isinstance(token_result.get("access_token"), str)
+                or not token_result["access_token"]
+                or not isinstance(token_type, str)
+                or token_type.casefold() != "bearer"
+            ):
+                raise RuntimeError("Discord OAuth returned an invalid token response.")
 
-    user_request = urllib.request.Request(
-        "https://discord.com/api/users/@me",
-        headers={"Authorization": f"Bearer {token_result['access_token']}"},
-    )
-    try:
-        with urllib.request.urlopen(user_request, timeout=15) as response:
-            user_result = json.loads(response.read(65536))
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        raise RuntimeError("Could not identify the Discord OAuth user.") from None
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        OSError,
-        json.JSONDecodeError,
-        UnicodeDecodeError,
-    ):
-        raise RuntimeError("Could not identify the Discord OAuth user.") from None
+            async with http.get(
+                "https://discord.com/api/users/@me",
+                headers={"Authorization": f"Bearer {token_result['access_token']}"},
+            ) as response:
+                if response.status != 200:
+                    raise RuntimeError(
+                        f"Could not identify the Discord OAuth user (HTTP {response.status})."
+                    )
+                user_result = await response.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        raise RuntimeError("Could not complete the Discord OAuth request.") from exc
 
     if not isinstance(user_result, dict):
         raise RuntimeError("Discord OAuth returned an invalid user response.")
@@ -149,9 +195,12 @@ def discord_oauth_user_id(
     if isinstance(user_id, bool) or not isinstance(user_id, (str, int)):
         raise RuntimeError("Discord OAuth returned an invalid user ID.")
     user_id = str(user_id)
-    if not user_id.isdecimal():
+    if not user_id.isascii() or not user_id.isdecimal():
         raise RuntimeError("Discord OAuth returned an invalid user ID.")
-    return user_id
+    display_name = user_result.get("global_name") or user_result.get("username")
+    if not isinstance(display_name, str) or not display_name.strip():
+        display_name = user_id
+    return {"id": str(int(user_id)), "name": display_name.strip()}
 
 
 def public_settings(settings: dict[str, str], channels_path: Path) -> dict:
@@ -294,7 +343,22 @@ class ConfigHandler(BaseHTTPRequestHandler):
             if expires_at <= now:
                 del self.server.sessions[session_id]
                 return False
-            return hmac.compare_digest(user_id, self.server.owner_id)
+            allowed = (
+                hmac.compare_digest(user_id, self.server.owner_id)
+                or user_id in self.server.access_users
+            )
+            if not allowed:
+                del self.server.sessions[session_id]
+            return allowed
+
+    def is_owner_session(self) -> bool:
+        session_id = self.cookie(ADMIN_SESSION_COOKIE)
+        with self.server.auth_lock:
+            session = self.server.sessions.get(session_id)
+            return (
+                session is not None
+                and hmac.compare_digest(session[0], self.server.owner_id)
+            )
 
     def security_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
@@ -405,8 +469,14 @@ class ConfigHandler(BaseHTTPRequestHandler):
         clear_state_cookie = self.cookie_header(OAUTH_STATE_COOKIE, "", 0)
         states = query.get("state", [])
         codes = query.get("code", [])
+        issuers = query.get("iss", [])
         state_cookie = self.cookie(OAUTH_STATE_COOKIE)
-        if len(states) != 1 or not states[0]:
+        if (
+            len(states) != 1
+            or not states[0]
+            or len(issuers) != 1
+            or issuers[0] != "https://discord.com"
+        ):
             self.send_html_with_cookie(
                 400,
                 b"<!doctype html><html><meta charset=\"utf-8\"><title>Invalid sign-in</title>"
@@ -443,11 +513,13 @@ class ConfigHandler(BaseHTTPRequestHandler):
             )
             return
         try:
-            user_id = discord_oauth_user_id(
-                codes[0],
-                client_id=self.server.oauth_client_id,
-                client_secret=self.server.oauth_client_secret,
-                redirect_uri=self.server.redirect_uri,
+            user = asyncio.run(
+                discord_oauth_user(
+                    codes[0],
+                    client_id=self.server.oauth_client_id,
+                    client_secret=self.server.oauth_client_secret,
+                    redirect_uri=self.server.redirect_uri,
+                )
             )
         except RuntimeError as exc:
             logging.warning("Discord OAuth failed: %s", exc)
@@ -458,7 +530,13 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 clear_state_cookie,
             )
             return
-        if not hmac.compare_digest(user_id, self.server.owner_id):
+        user_id = user["id"]
+        with self.server.auth_lock:
+            allowed = (
+                hmac.compare_digest(user_id, self.server.owner_id)
+                or user_id in self.server.access_users
+            )
+        if not allowed:
             self.send_html_with_cookie(
                 403,
                 b"<!doctype html><html><meta charset=\"utf-8\"><title>Access denied</title>"
@@ -512,11 +590,24 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 self.send_json(500, {"error": "Website konnte nicht geladen werden."})
         elif parsed.path == "/logged-out":
             self.send_page(200, "You have been signed out.")
-        elif parsed.path in ("/api/settings", "/api/languages"):
+        elif parsed.path in ("/api/settings", "/api/languages", "/api/access-users"):
             if not self.authorized():
                 self.send_json(401, {"error": "Bitte erneut mit Discord anmelden."})
                 return
-            if parsed.path == "/api/settings":
+            if parsed.path == "/api/access-users":
+                if not self.is_owner_session():
+                    self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
+                    return
+                with self.server.auth_lock:
+                    users = [
+                        {"id": user_id, "name": name}
+                        for user_id, name in sorted(
+                            self.server.access_users.items(),
+                            key=lambda entry: int(entry[0]),
+                        )
+                    ]
+                self.send_json(200, {"users": users})
+            elif parsed.path == "/api/settings":
                 try:
                     with self.server.settings_lock:
                         settings = public_settings(
@@ -580,6 +671,59 @@ class ConfigHandler(BaseHTTPRequestHandler):
             return
         self.send_json(200, {"message": "Gespeichert. Starte den Bot neu, um Änderungen zu übernehmen."})
 
+    def do_PUT(self) -> None:
+        if (
+            not self.expected_host()
+            or self.headers.get("Origin") != self.server.public_origin
+        ):
+            self.send_json(403, {"error": "Zugriff verweigert."})
+            return
+        if urlsplit(self.path).path != "/api/access-users":
+            self.send_json(404, {"error": "Nicht gefunden."})
+            return
+        if not self.authorized():
+            self.send_json(401, {"error": "Bitte erneut mit Discord anmelden."})
+            return
+        if not self.is_owner_session():
+            self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= MAX_BODY:
+                raise ValueError("Ungültige Anfragelänge.")
+            data = json.loads(self.rfile.read(length))
+            if not isinstance(data, dict):
+                raise ValueError("Die Nutzerliste muss gültige Discord-Benutzer-IDs enthalten.")
+            users = normalize_admin_web_users(data.get("users"), self.server.owner_id)
+            with self.server.auth_lock:
+                save_admin_web_users(self.server.access_users_path, users)
+                self.server.access_users = users
+                self.server.sessions = {
+                    session_id: session
+                    for session_id, session in self.server.sessions.items()
+                    if session[1] > time.monotonic()
+                    and (
+                        hmac.compare_digest(session[0], self.server.owner_id)
+                        or session[0] in users
+                    )
+                }
+        except (ValueError, UnicodeDecodeError) as exc:
+            self.send_json(400, {"error": str(exc)})
+            return
+        except OSError:
+            logging.exception("Could not save the website access list.")
+            self.send_json(500, {"error": "Website-Zugriffe konnten nicht gespeichert werden."})
+            return
+        self.send_json(
+            200,
+            {
+                "users": [
+                    {"id": user_id, "name": name}
+                    for user_id, name in sorted(users.items(), key=lambda entry: int(entry[0]))
+                ]
+            },
+        )
+
 
 class ConfigServer(ThreadingHTTPServer):
     def __init__(
@@ -608,6 +752,9 @@ class ConfigServer(ThreadingHTTPServer):
             raise ValueError("DISCORD_OAUTH_CLIENT_ID must be a positive Discord application ID.")
         if not owner_id.isdecimal() or int(owner_id) <= 0:
             raise ValueError("ADMIN_WEB_OWNER_ID must be a positive Discord user ID.")
+        owner_id = str(int(owner_id))
+        access_users_path = env_path.with_name(ADMIN_WEB_USERS_FILENAME)
+        access_users = read_admin_web_users(access_users_path, owner_id)
 
         redirect_uri = oauth_values["DISCORD_OAUTH_REDIRECT_URI"]
         parsed_redirect = urlsplit(redirect_uri)
@@ -660,6 +807,7 @@ class ConfigServer(ThreadingHTTPServer):
         super().__init__((host or configured_host, bind_port), ConfigHandler)
         self.env_path = env_path
         self.channels_path = env_path.with_name("settings.json")
+        self.access_users_path = access_users_path
         self.oauth_client_id = client_id
         self.oauth_client_secret = oauth_values["DISCORD_OAUTH_CLIENT_SECRET"]
         self.redirect_uri = redirect_uri
@@ -669,6 +817,7 @@ class ConfigServer(ThreadingHTTPServer):
         self.cookie_secure = parsed_redirect.scheme == "https"
         self.settings_lock = threading.Lock()
         self.auth_lock = threading.Lock()
+        self.access_users = access_users
         self.oauth_states: dict[str, float] = {}
         self.sessions: dict[str, tuple[str, float]] = {}
 
