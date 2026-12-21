@@ -81,9 +81,29 @@ def discord_oauth_user_id(
             token_result = json.loads(response.read(65536))
     except urllib.error.HTTPError as exc:
         status = exc.code
+        try:
+            error_response = json.loads(exc.read(4096))
+        except (OSError, ValueError):
+            error_response = None
+        error_code = (
+            error_response.get("error")
+            if isinstance(error_response, dict)
+            else None
+        )
+        if (
+            not isinstance(error_code, str)
+            or not error_code
+            or len(error_code) > 64
+            or not error_code.isascii()
+            or not error_code.replace("_", "").replace("-", "").isalnum()
+        ):
+            error_code = None
         exc.close()
+        detail = f"HTTP {status}"
+        if error_code is not None:
+            detail += f", {error_code}"
         raise RuntimeError(
-            f"Discord OAuth token exchange failed (HTTP {status})."
+            f"Discord OAuth token exchange failed ({detail})."
         ) from None
     except (
         urllib.error.URLError,
