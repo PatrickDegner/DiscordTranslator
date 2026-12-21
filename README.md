@@ -1,11 +1,10 @@
 # Discord Translator
 
-Translate conversations between Discord text channels with the Gemini API.
+Translate conversations between Discord text channels with Google Gemini or OpenAI.
 Choose channels and languages in a local browser UI; keep credentials and model
 names in `.env`.
 
-> **Current provider:** Gemini through Google AI Studio. Google Cloud
-> Translation is not currently integrated.
+Google Cloud Translation is not currently integrated.
 
 ![Configuration UI showing an example channel group](docs/configuration-ui.png)
 
@@ -19,7 +18,7 @@ names in `.env`.
   of 30 common languages, and add channels with **+ Channel hinzufügen**.
 - **Conversation sync:** Forward attachments, mirror reactions, and propagate
   edits and deletions. Replies include a quoted excerpt of the original.
-- **Fewer Gemini requests:** Skip translation for emoji-only, link-only,
+- **Fewer API requests:** Skip translation for emoji-only, link-only,
   numeric-only, and other non-text messages. Recognized links, Discord markup,
   and formatted code are preserved outside translation requests.
 - **Retries:** Retry temporary Gemini 503 errors, optionally using a fallback
@@ -29,9 +28,9 @@ names in `.env`.
 
 - Python 3.10 or newer
 - A Discord bot invited to the server with access to the selected channels
-- A [Google AI Studio API key](https://aistudio.google.com/apikey) and access
-  to a Gemini model that supports text generation
-- Internet access for Discord and Gemini
+- Either a [Google AI Studio API key](https://aistudio.google.com/apikey) for
+  Gemini or an [OpenAI API key](https://platform.openai.com/api-keys) for a GPT model
+- Internet access for Discord and the selected provider
 
 ## Quick start
 
@@ -77,26 +76,40 @@ cp .env.example .env
 
 ### 2. Configure credentials and models
 
-Edit `.env`:
+Edit `.env` and choose one provider. For Google:
 
 ```dotenv
 DISCORD_BOT_TOKEN=your-discord-bot-token
+TRANSLATION_PROVIDER=google
 GEMINI_API_KEY=your-google-ai-studio-api-key
 GEMINI_MODEL=gemini-helium
 GEMINI_FALLBACK_MODEL=
 ```
 
-Choose a model available to your API key. The fallback is optional; if set, it
-must be a different model available to the same key. Check
-[Google's model list](https://ai.google.dev/gemini-api/docs/models) for model
-IDs and availability.
+For OpenAI:
+
+```dotenv
+DISCORD_BOT_TOKEN=your-discord-bot-token
+TRANSLATION_PROVIDER=openai
+OPENAI_API_KEY=your-openai-api-key
+OPENAI_MODEL=gpt-4o-mini
+```
+
+Only the selected provider's key and model are used. Choose a model available
+to your key from [Google's model list](https://ai.google.dev/gemini-api/docs/models)
+or [OpenAI's model list](https://platform.openai.com/docs/models). The Google
+fallback is optional; if set, it must be a different model available to the
+same key.
 
 | Variable | Purpose |
 | --- | --- |
 | `DISCORD_BOT_TOKEN` | Discord bot token; required. |
-| `GEMINI_API_KEY` | Google AI Studio API key; required. |
+| `TRANSLATION_PROVIDER` | `google` or `openai`; defaults to `google` for existing configurations. |
+| `GEMINI_API_KEY` | Google AI Studio API key; required for Google. |
 | `GEMINI_MODEL` | Primary model ID. Defaults to `gemini-helium` if unset. |
-| `GEMINI_FALLBACK_MODEL` | Optional fallback model ID for repeated HTTP 503 responses. |
+| `GEMINI_FALLBACK_MODEL` | Google only: optional fallback model ID for repeated HTTP 503 responses. |
+| `OPENAI_API_KEY` | OpenAI API key; required for OpenAI. |
+| `OPENAI_MODEL` | OpenAI chat model ID. Defaults to `gpt-4o-mini` if unset. |
 | `MESSAGE_STORE_PATH` | Optional SQLite path; defaults to `translator_state.sqlite3`. |
 
 Existing process environment variables override `.env`. The UI does not
@@ -161,7 +174,7 @@ it. The configuration UI and bot are separate processes.
 
 Each channel has a configured language. A message in one channel is translated
 to the language of every other channel in its group. Routes with the same
-source and target language forward text without a Gemini request.
+source and target language forward text without a translation request.
 
 The bot ignores messages from bots. It forwards uploaded attachments and GIFs,
 preserves source links for Discord previews, and forwards an embed-only image
@@ -169,21 +182,28 @@ URL when no source link or attachment is available.
 
 Messages consisting only of links, emoji, numbers, punctuation, Discord
 mentions or timestamps, or backtick-formatted code are forwarded without a
-Gemini request. Recognized HTTP(S) URLs, custom Discord emoji, mentions,
+translation request. Recognized HTTP(S) URLs, custom Discord emoji, mentions,
 timestamps, and backtick-formatted code stay outside requests even when mixed
 with text. Standard emoji and numbers accompanying text may be sent with that
 text.
 
 This filter is heuristic, not language detection: unformatted code or other
-non-chat content containing letters can still be sent. A message can require
-multiple requests when it contains separate text segments or has multiple
-destination languages. Check Google's privacy terms and pricing before use.
+non-chat content containing letters can still be sent. Separate text segments
+are batched into one request per source/target language pair; if the provider
+does not preserve the segment marker, the bot retries those segments
+individually to preserve the message. Results are reused across destination
+channels and repeated text in a bounded in-memory cache, which is cleared when
+the bot stops. A message can still require multiple requests for multiple
+destination languages. Check the selected provider's privacy terms and pricing
+before use.
 
-Reactions are mirrored through Discord without a Gemini request. Translated
+Reactions are mirrored through Discord without a translation request. Translated
 replies include a plain-text quote rather than a native Discord reply bar.
 Message associations are stored in SQLite so edits, reactions, and deletions
-can continue to synchronize after a restart. Deleting any tracked message
-removes the rest of its group when permissions allow.
+can continue to synchronize after a restart. The database is not age-pruned:
+removing older associations would stop those messages from synchronizing edits,
+reactions, and deletions. Deleting any tracked message removes the rest of its
+group when permissions allow.
 
 ## Retries and limits
 
@@ -192,11 +212,12 @@ removes the rest of its group when permissions allow.
 | Discord HTTP 429 | discord.py normally handles the limit. If a 429 reaches the bot, the affected request stays in an in-memory queue and retries until success or a different error. It waits at least 15 seconds, or longer if Discord specifies a longer delay. |
 | Gemini HTTP 503 | Up to three attempts per model, with approximately 2- and 4-second waits plus jitter. After three primary-model 503s, the optional fallback gets up to three attempts. |
 | Other Gemini errors | Errors such as HTTP 429 and network timeouts are not retried and do not trigger the fallback. |
+| OpenAI errors | API and network errors are not retried; the Gemini fallback does not apply. |
 
-If all Gemini attempts fail, the translation is logged as failed and is not
-delivered. Each new translation starts with the primary model. Other
-translations wait while Gemini is retrying, and each request uses a 60-second
-network timeout.
+If translation fails, it is logged as failed and is not delivered. Each new
+Gemini translation starts with the primary model. Other translations wait
+while Gemini is retrying, and each provider request uses a 60-second network
+timeout.
 
 A Discord-rate-limited destination does not block delivery to other destination
 channels, although edits and deletions can wait for queued deliveries. Pending
@@ -210,6 +231,8 @@ requests are in memory and are lost when the bot stops or restarts.
 | Gemini HTTP 404 | Check the model ID, API version support, and model availability to your key. Environment variables override `.env`. |
 | Gemini HTTP 503 | The service reported that it was unavailable. The bot retries and can switch to the configured fallback; both models may still fail. |
 | Gemini HTTP 429 | Check the Gemini project's quota and rate limits. This is separate from the Discord 429 queue. |
+| OpenAI HTTP 401 or 404 | Check the API key and model availability for the OpenAI project. |
+| OpenAI HTTP 429 | Check the logged reason: API credit balance, spending or usage limits, or request rate limits. If no reason is available, check all three in the OpenAI platform. ChatGPT subscriptions do not provide API credits. Failed translations are not automatically resent. |
 | Voice dependency warnings | PyNaCl and davey are for voice support; this text bot does not require voice. |
 | Bot does not see message text | Enable **Message Content Intent** and verify channel permissions. |
 

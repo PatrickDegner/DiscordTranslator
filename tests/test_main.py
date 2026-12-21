@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ import discord
 
 from main import (
     GeminiTranslator,
+    OpenAITranslator,
     ChannelTranslator,
     MessageStore,
     TranslationClient,
@@ -21,11 +23,13 @@ from main import (
     build_translation_routes,
     configured_channel_groups,
     configured_channels,
+    configured_translator_factory,
     log_bot_ready,
     retry_discord_request,
     run_bot,
     required_channel_id,
     split_message,
+    TRANSLATION_SEGMENT_MARKER,
     translate_preserving_tokens,
 )
 
@@ -161,7 +165,7 @@ class HelperTests(unittest.TestCase):
         )
 
         self.assertEqual(translated, f"ПРИВЕТ {emote} {url} МИР")
-        self.assertEqual(calls, ["привет ", " мир"])
+        self.assertEqual(calls, [f"привет{TRANSLATION_SEGMENT_MARKER}мир"])
 
     def test_media_and_emoji_only_skip_translation(self) -> None:
         messages = (
@@ -192,7 +196,26 @@ class HelperTests(unittest.TestCase):
             translate_preserving_tokens(text, fake_translate),
             "HELLO <@123> `print('hello')` <t:123:F> WORLD",
         )
-        self.assertEqual(calls, ["hello ", " world"])
+        self.assertEqual(
+            calls,
+            [f"hello{TRANSLATION_SEGMENT_MARKER}world"],
+        )
+
+    def test_translation_falls_back_when_batch_marker_is_not_preserved(self) -> None:
+        calls: list[str] = []
+        marker = TRANSLATION_SEGMENT_MARKER
+
+        def fake_translate(text: str) -> str:
+            calls.append(text)
+            if marker in text:
+                return "HELLOWORLD"
+            return text.upper()
+
+        self.assertEqual(
+            translate_preserving_tokens("hello <@123> world", fake_translate),
+            "HELLO <@123> WORLD",
+        )
+        self.assertEqual(calls, [f"hello{marker}world", "hello", "world"])
 
     def test_text_with_emoji_is_still_translated(self) -> None:
         calls: list[str] = []
@@ -410,6 +433,33 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         group = store.group_for_message(source.id)
         self.assertIsNotNone(group)
         self.assertEqual(len(group[1]), 3)
+
+    async def test_reuses_cached_translation_for_same_language_and_text(self) -> None:
+        translations: list[tuple[str, str, str]] = []
+
+        class CountingTranslator:
+            def __init__(self, *, source: str, target: str) -> None:
+                self.source = source
+                self.target = target
+
+            def translate(self, text: str) -> str:
+                translations.append((self.source, self.target, text))
+                return f"{self.source}>{self.target}:{text}"
+
+        translator, client, _ = self.make_translator(
+            channels=[(10, "en"), (20, "ru"), (30, "ru")],
+            translator_factory=CountingTranslator,
+        )
+        await translator.on_message(make_source_message(client.channels[10], message_id=501))
+        await translator.on_message(make_source_message(client.channels[10], message_id=502))
+
+        self.assertEqual(len(translations), 1)
+        self.assertEqual(len(client.channels[20].sent), 2)
+        self.assertEqual(len(client.channels[30].sent), 2)
+        self.assertEqual(
+            [message.content for message in client.channels[20].sent],
+            ["en>ru:Hello", "en>ru:Hello"],
+        )
 
     async def test_translates_to_more_than_three_channels(self) -> None:
         fake_client = FakeClient()
@@ -1294,11 +1344,111 @@ class GeminiTranslatorTests(unittest.TestCase):
     def test_preserves_spaces_around_urls(self) -> None:
         import io
 
-        body = b'{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Hallo"}]}}]}'
+        body = (
+            '{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":'
+            f'"Hallo{TRANSLATION_SEGMENT_MARKER}Hallo"'
+            '}]}}]}'
+        ).encode()
         translator = GeminiTranslator(source="en", target="de", api_key="secret", model="gemini-test")
-        with patch("main.urllib.request.urlopen", side_effect=lambda *a, **k: io.BytesIO(body)):
+        with patch("main.urllib.request.urlopen", side_effect=lambda *a, **k: io.BytesIO(body)) as urlopen:
             translated = translate_preserving_tokens("Hello https://example.test Hello", translator.translate)
         self.assertEqual(translated, "Hallo https://example.test Hallo")
+        self.assertEqual(urlopen.call_count, 1)
+
+class OpenAITranslatorTests(unittest.TestCase):
+    def test_sends_configured_model_and_preserves_whitespace(self) -> None:
+        body = b'{"choices":[{"finish_reason":"stop","message":{"content":"Hallo"}}]}'
+        translator = OpenAITranslator(source="en", target="de", api_key="secret", model="gpt-test")
+        with patch("main.urllib.request.urlopen", return_value=io.BytesIO(body)) as urlopen:
+            self.assertEqual(translator.translate(" Hello "), " Hallo ")
+        request = urlopen.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(request.full_url, "https://api.openai.com/v1/chat/completions")
+        self.assertEqual(request.get_header("Authorization"), "Bearer secret")
+        self.assertEqual(payload["model"], "gpt-test")
+        self.assertIn("from en to de", payload["messages"][0]["content"])
+        self.assertEqual(payload["messages"][1], {"role": "user", "content": "Hello"})
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 60)
+
+    def test_empty_input_does_not_make_a_request(self) -> None:
+        translator = OpenAITranslator(source="en", target="de", api_key="secret", model="gpt-test")
+        with patch("main.urllib.request.urlopen") as urlopen:
+            self.assertEqual(translator.translate("  "), "  ")
+        urlopen.assert_not_called()
+
+    def test_rejects_unsuccessful_or_invalid_responses(self) -> None:
+        translator = OpenAITranslator(source="en", target="de", api_key="secret", model="gpt-test")
+        bodies = (
+            b'not-json',
+            b'{}',
+            b'{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}',
+            b'{"choices":[{"finish_reason":"stop","message":{"refusal":"No","content":null}}]}',
+            b'{"choices":[{"finish_reason":"stop","message":{"content":""}}]}',
+            b'{"choices":[{"finish_reason":"stop","message":{"content":42}}]}',
+        )
+        for body in bodies:
+            with self.subTest(body=body), patch("main.urllib.request.urlopen", return_value=io.BytesIO(body)):
+                with self.assertRaises(RuntimeError):
+                    translator.translate("Hello")
+
+    def test_http_errors_do_not_expose_key(self) -> None:
+        from urllib.error import HTTPError
+
+        translator = OpenAITranslator(source="en", target="de", api_key="secret", model="gpt-test")
+        error = HTTPError("https://example.test/secret", 429, "Rate limited", {}, None)
+        with patch("main.urllib.request.urlopen", side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, r"HTTP 429") as caught:
+                translator.translate("Hello")
+        self.assertNotIn("secret", str(caught.exception))
+
+    def test_429_reports_safe_actionable_reason(self) -> None:
+        from urllib.error import HTTPError
+
+        translator = OpenAITranslator(source="en", target="de", api_key="secret", model="gpt-test")
+        cases = (
+            (b'{"error":{"code":"credit_balance_exhausted","message":"secret"}}', "credit balance"),
+            (b'{"error":{"code":"project_spend_limit_exceeded"}}', "project_spend_limit_exceeded"),
+            (b'{"error":{"type":"insufficient_quota"}}', "quota or spending limit"),
+            (b'{"error":{"code":"slow_down"}}', "Rate limit"),
+            (b'{"error":{"type":"rate_limit_error"}}', "Rate limit"),
+            (b'{"error":{"code":"secret","message":"secret"}}', "billing, quota, and rate limits"),
+            (b'not-json', "billing, quota, and rate limits"),
+        )
+        for body, expected in cases:
+            error = HTTPError("https://example.test/secret", 429, "Error", {}, io.BytesIO(body))
+            with self.subTest(body=body), patch("main.urllib.request.urlopen", side_effect=error):
+                with self.assertRaises(RuntimeError) as caught:
+                    translator.translate("Hello")
+                self.assertIn(expected, str(caught.exception))
+                self.assertNotIn("secret", str(caught.exception))
+                self.assertTrue(error.closed)
+
+
+class TranslatorConfigurationTests(unittest.TestCase):
+    def test_selects_provider_and_ignores_other_provider_settings(self) -> None:
+        settings = {
+            "TRANSLATION_PROVIDER": " OPENAI ", "OPENAI_API_KEY": "openai-key",
+            "OPENAI_MODEL": "gpt-test", "GEMINI_MODEL": "invalid/model",
+        }
+        with patch.dict(os.environ, settings, clear=True):
+            translator = configured_translator_factory()(source="en", target="de")
+        self.assertIsInstance(translator, OpenAITranslator)
+        self.assertEqual(translator.model, "gpt-test")
+        self.assertEqual(translator.api_key, "openai-key")
+
+    def test_rejects_invalid_provider_missing_key_and_empty_model(self) -> None:
+        cases = (
+            ({"TRANSLATION_PROVIDER": "other"}, "TRANSLATION_PROVIDER"),
+            ({"TRANSLATION_PROVIDER": "openai"}, "OPENAI_API_KEY"),
+            ({"TRANSLATION_PROVIDER": "google"}, "GEMINI_API_KEY"),
+            ({"TRANSLATION_PROVIDER": "openai", "OPENAI_API_KEY": "key", "OPENAI_MODEL": " "},
+             "OPENAI_MODEL"),
+        )
+        for settings, message in cases:
+            with self.subTest(settings=settings), patch.dict(os.environ, settings, clear=True):
+                with self.assertRaisesRegex(ValueError, message):
+                    configured_translator_factory()(source="en", target="de")
+
 
 class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
     async def test_fallback_model_is_loaded_from_environment(self) -> None:
@@ -1317,6 +1467,21 @@ class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
         translator = factory(source="en", target="de")
         self.assertEqual(translator.model, "primary")
         self.assertEqual(translator.fallback_model, "backup")
+
+    async def test_openai_provider_is_used_by_bot(self) -> None:
+        client = SimpleNamespace(event=lambda func: func, start=AsyncMock())
+        settings = {
+            "DISCORD_BOT_TOKEN": "test-token", "TRANSLATION_PROVIDER": "openai",
+            "OPENAI_API_KEY": "test-key", "OPENAI_MODEL": "gpt-test",
+            "MESSAGE_STORE_PATH": ":memory:",
+        }
+        with patch.dict(os.environ, settings, clear=True), patch("main.load_dotenv"), \
+             patch("main.load_channel_groups", return_value={"chat": [(10, "en"), (20, "de")]}), \
+             patch("main.discord.Client", return_value=client), patch("main.ChannelTranslator") as channel_translator:
+            channel_translator.return_value.close = AsyncMock()
+            await run_bot()
+        factory = channel_translator.call_args.kwargs["translator_factory"]
+        self.assertIsInstance(factory(source="en", target="de"), OpenAITranslator)
 
 
 if __name__ == "__main__":
