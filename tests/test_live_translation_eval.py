@@ -16,6 +16,33 @@ def display(text: str) -> None:
 
 @unittest.skipUnless(os.environ.get("RUN_LIVE_LLM_EVAL") == "1", "Live LLM evaluation is opt-in")
 class LiveTranslationEval(unittest.IsolatedAsyncioTestCase):
+    async def test_single_channel_language_pair(self) -> None:
+        load_dotenv()
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        translator = ChannelTranslator(
+            Mock(spec=discord.Client), [], store,
+            translator_factory=configured_translator_factory(),
+        )
+        cases = (
+            ("The red car is parked in front of the house.", "en", (("rot",), ("auto", "wagen"), ("haus",))),
+            ("Der rote Wagen steht vor dem Haus.", "de", (("red",), ("car", "vehicle"), ("house",))),
+            ("Le train arrive demain matin.", "fr", ()),
+        )
+        for text, expected_language, words in cases:
+            with self.subTest(text=text):
+                result = await translator.translate_message(text, "en", ["de", "en"])
+                local = translator.single_channel_translation(text, ("en", "de"), result)
+                display(f"\nSingle channel: detected={result.detected_language}, reply={local!r}")
+                self.assertIsNotNone(result.detected_language)
+                self.assertEqual(normalized_language_code(result.detected_language or ""), expected_language)
+                if words:
+                    self.assertTrue(local)
+                    for alternatives in words:
+                        self.assertTrue(any(word in local.casefold() for word in alternatives))
+                else:
+                    self.assertEqual(local, "")
+
     async def test_synthetic_messages(self) -> None:
         load_dotenv()
         factory = configured_translator_factory()

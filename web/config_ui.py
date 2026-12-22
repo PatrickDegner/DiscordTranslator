@@ -20,7 +20,7 @@ import discord
 import pycountry
 from dotenv import dotenv_values
 
-from main import channel_groups_from_data, channel_groups_from_ui
+from main import channel_groups_from_ui, channel_settings_from_data, single_channels_from_ui
 
 
 WEB_ROOT = Path(__file__).resolve().parent
@@ -30,7 +30,6 @@ HTML_PATH = WEB_ROOT / "config_ui.html"
 I18N_PATH = WEB_ROOT / "i18n.js"
 LOGO_PATH = WEB_ROOT / "Translate.jpg"
 MAX_BODY = 64 * 1024
-ADMIN_WEB_USERS_FILENAME = "admin_web_users.json"
 SERVER_ACCESS_FILENAME = "admin_web_server_users.json"
 OAUTH_STATE_TTL_SECONDS = 600
 ADMIN_SESSION_TTL_SECONDS = 8 * 60 * 60
@@ -85,41 +84,6 @@ def normalize_admin_web_users(users: object, owner_id: str) -> dict[str, str]:
             raise ValueError("Die Bezeichnung muss höchstens 80 Zeichen lang sein.")
         normalized[user_id] = name.strip()
     return normalized
-
-
-def read_admin_web_users(path: Path, owner_id: str) -> dict[str, str]:
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise ValueError("Die gespeicherte Website-Nutzerliste ist ungültig.") from exc
-    if not isinstance(data, dict):
-        raise ValueError("Die gespeicherte Website-Nutzerliste ist ungültig.")
-    return normalize_admin_web_users(data.get("users"), owner_id)
-
-
-def save_admin_web_users(path: Path, users: dict[str, str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=".translator-users-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump(
-                {
-                    "users": [
-                        {"id": user_id, "name": name}
-                        for user_id, name in sorted(users.items(), key=lambda entry: int(entry[0]))
-                    ]
-                },
-                file,
-                ensure_ascii=False,
-                indent=2,
-            )
-            file.write("\n")
-        os.replace(temp_name, path)
-    finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
 
 
 def valid_server_id(value: object) -> bool:
@@ -254,67 +218,20 @@ async def discord_oauth_user(
     return {"id": str(int(user_id)), "name": display_name.strip()}
 
 
-def public_settings(settings: dict[str, str], channels_path: Path) -> dict:
-    names = [name.strip() for name in settings.get("TRANSLATION_GROUPS", "").split(",") if name.strip()]
-    groups = []
-    for name in names or ["default"]:
-        prefix = f"{name.upper()}_" if names else ""
-        channels = [
-            {"id": settings.get(f"{prefix}CHANNEL_{suffix}_ID", ""),
-             "language": settings.get(f"{prefix}CHANNEL_{suffix}_LANGUAGE", "")}
-            for suffix in ("A", "B", "C")
-        ]
-        groups.append({"name": name, "channels": channels})
+def configuration_data(channels_path: Path) -> dict:
     if channels_path.exists():
         try:
             data = json.loads(channels_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ValueError("Die gespeicherte Channel-Konfiguration ist ungültig.") from exc
-        if not isinstance(data, dict):
-            raise ValueError("Die gespeicherte Channel-Konfiguration ist ungültig.")
-        channel_groups_from_data(data)
-        groups = data["groups"]
-    return {"groups": groups}
-
-
-def configuration_data(settings: dict[str, str], channels_path: Path) -> dict:
-    if channels_path.exists():
-        try:
-            data = json.loads(channels_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise ValueError("Die gespeicherte Channel-Konfiguration ist ungültig.") from exc
-        channel_groups_from_data(data)
+        channel_settings_from_data(data)
         return data
-    groups = public_settings({**settings, **os.environ}, channels_path)["groups"]
-    if not any(channel["id"].strip() or channel["language"].strip()
-               for group in groups for channel in group["channels"]):
-        groups = []
-    if groups:
-        channel_groups_from_ui(groups)
-    return {"groups": groups, "servers": {}}
+    return {"servers": {}}
 
 
 def save_configuration(channels_path: Path, data: dict) -> None:
-    channel_groups_from_data(data)
+    channel_settings_from_data(data)
     atomic_write_json(channels_path, data, ".translator-channels-")
-
-
-def save_settings(channels_path: Path, data: object) -> None:
-    if not isinstance(data, dict):
-        raise ValueError("Ungültige Einstellungen.")
-    groups = data.get("groups")
-    channel_groups_from_ui(groups)
-
-    channels_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=".translator-channels-", dir=channels_path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump({"groups": groups}, file, ensure_ascii=False, indent=2)
-            file.write("\n")
-        os.replace(temp_name, channels_path)
-    finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
 
 
 def available_languages() -> list[dict]:
@@ -760,12 +677,10 @@ class ConfigHandler(BaseHTTPRequestHandler):
                     self.send_json(200, {"users": users})
                 else:
                     with self.server.settings_lock:
-                        data = configuration_data(
-                            read_settings(self.server.env_path), self.server.channels_path,
-                        )
+                        data = configuration_data(self.server.channels_path)
                     self.send_json(200, {
                         "groups": data.get("servers", {}).get(server_id, []),
-                        "legacy_groups": data["groups"] if self.is_owner_session() else [],
+                        "single_channels": data.get("single_channels", {}).get(server_id, []),
                     })
             except (ValueError, OSError) as exc:
                 self.send_json(500, {"error": str(exc)})
@@ -778,7 +693,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
         if not self.expected_host() or self.headers.get("Origin") != self.server.public_origin:
             self.send_json(403, {"error": "Zugriff verweigert."})
             return
-        if self.path not in ("/api/settings", "/api/channels", "/api/legacy", "/logout"):
+        if self.path not in ("/api/settings", "/api/channels", "/logout"):
             self.send_json(404, {"error": "Nicht gefunden."})
             return
         if not self.authorized():
@@ -820,42 +735,27 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 return
             if not isinstance(data, dict):
                 raise ValueError("Ungültige Einstellungen.")
-            if self.path == "/api/legacy" and not self.is_owner_session():
-                self.send_json(403, {"error": "Nur der Hauptadmin darf alte Gruppen verwalten."})
-                return
             visible = {int(channel["id"]) for channel in server["channels"]}
             with self.server.settings_lock:
                 with self.server.auth_lock:
                     if not self.server_session_valid_locked(server_id):
                         self.send_json(403, {"error": "Kein Zugriff auf diesen Discord-Server."})
                         return
-                    saved = configuration_data(
-                        read_settings(self.server.env_path), self.server.channels_path,
-                    )
-                    server_groups = saved.setdefault("servers", {}).setdefault(server_id, [])
-                    if self.path == "/api/legacy":
-                        name, action = data.get("name"), data.get("action")
-                        if not isinstance(name, str) or action not in ("import", "delete"):
-                            raise ValueError("Ungültige Aktion für die alte Gruppe.")
-                        legacy = next((group for group in saved["groups"] if group["name"] == name), None)
-                        if legacy is None:
-                            raise ValueError("Die alte Gruppe wurde nicht gefunden.")
-                        if action == "import":
-                            parsed = channel_groups_from_ui([legacy])
-                            if any(channel_id not in visible for channels in parsed.values()
-                                   for channel_id, _ in channels):
-                                raise ValueError("Alle Channels müssen auf diesem Server sichtbar sein.")
-                            server_groups.append(legacy)
-                        saved["groups"].remove(legacy)
-                    else:
-                        groups = data.get("groups")
-                        if not isinstance(groups, list):
-                            raise ValueError("Ungültige Channel-Gruppen.")
-                        parsed = channel_groups_from_ui(groups) if groups else {}
-                        if any(channel_id not in visible for channels in parsed.values()
-                               for channel_id, _ in channels):
+                    saved = configuration_data(self.server.channels_path)
+                    groups = data.get("groups")
+                    if not isinstance(groups, list):
+                        raise ValueError("Ungültige Channel-Gruppen.")
+                    parsed = channel_groups_from_ui(groups) if groups else {}
+                    if any(channel_id not in visible for channels in parsed.values()
+                           for channel_id, _ in channels):
+                        raise ValueError("Alle Channels müssen auf diesem Server sichtbar sein.")
+                    if "single_channels" in data:
+                        singles = data["single_channels"]
+                        parsed_singles = single_channels_from_ui(singles)
+                        if any(channel_id not in visible for channel_id in parsed_singles):
                             raise ValueError("Alle Channels müssen auf diesem Server sichtbar sein.")
-                        saved["servers"][server_id] = groups
+                        saved.setdefault("single_channels", {})[server_id] = singles
+                    saved.setdefault("servers", {})[server_id] = groups
                     save_configuration(self.server.channels_path, saved)
         except (ValueError, UnicodeDecodeError) as exc:
             self.send_json(400, {"error": str(exc)})

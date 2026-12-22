@@ -16,15 +16,16 @@ import discord
 from main import (
     GeminiTranslator,
     OpenAITranslator,
+    ChannelSettings,
     ChannelTranslator,
     MessageStore,
+    SingleChannel,
     TranslationClient,
     TranslationBatch,
     TranslationRoute,
     build_group_translation_routes,
     build_translation_routes,
-    configured_channel_groups,
-    configured_channels,
+    channel_settings_from_data,
     configured_translator_factory,
     log_bot_ready,
     message_group_in_guild,
@@ -39,6 +40,16 @@ from main import (
 
 
 class HelperTests(unittest.TestCase):
+    def test_single_channel_settings_reject_cross_server_duplicates_and_bad_server_ids(self) -> None:
+        entry = {"id": "10", "languages": ["en", "de"]}
+        self.assertEqual(
+            channel_settings_from_data({"groups": [], "single_channels": {"1": [entry]}}).single_channels,
+            {10: SingleChannel(1, ("en", "de"))},
+        )
+        for servers in ({"1": [entry], "2": [entry]}, {"01": [entry]}, {"1": "invalid"}):
+            with self.subTest(servers=servers), self.assertRaises(ValueError):
+                channel_settings_from_data({"groups": [], "single_channels": servers})
+
     def test_required_channel_id_parses_positive_integer(self) -> None:
         with patch.dict(os.environ, {"TEST_CHANNEL_ID": " 12345 "}):
             self.assertEqual(required_channel_id("TEST_CHANNEL_ID"), 12345)
@@ -51,65 +62,12 @@ class HelperTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     required_channel_id("TEST_CHANNEL_ID")
 
-    def test_configured_channels_accepts_optional_channel_c(self) -> None:
-        settings = {
-            "CHANNEL_A_ID": "10",
-            "CHANNEL_A_LANGUAGE": "ru",
-            "CHANNEL_B_ID": "20",
-            "CHANNEL_B_LANGUAGE": "en",
-            "CHANNEL_C_ID": "30",
-            "CHANNEL_C_LANGUAGE": "de",
-        }
-        with patch.dict(os.environ, settings, clear=True):
-            channels = configured_channels()
-
-        self.assertEqual(channels, [(10, "ru"), (20, "en"), (30, "de")])
-
-    def test_configured_channels_rejects_partial_or_duplicate_channels(self) -> None:
-        base = {
-            "CHANNEL_A_ID": "10",
-            "CHANNEL_A_LANGUAGE": "ru",
-            "CHANNEL_B_ID": "20",
-            "CHANNEL_B_LANGUAGE": "en",
-        }
-        with patch.dict(
-            os.environ,
-            {**base, "CHANNEL_C_ID": "30"},
-            clear=True,
-        ):
-            with self.assertRaisesRegex(ValueError, "must both be set"):
-                configured_channels()
-        with patch.dict(
-            os.environ,
-            {**base, "CHANNEL_C_ID": "10", "CHANNEL_C_LANGUAGE": "de"},
-            clear=True,
-        ):
-            with self.assertRaisesRegex(ValueError, "unique channel ID"):
-                configured_channels()
-
     def test_configured_groups_keep_channel_sets_separate(self) -> None:
-        settings = {
-            "TRANSLATION_GROUPS": "chat,important",
-            "CHAT_CHANNEL_A_ID": "10",
-            "CHAT_CHANNEL_A_LANGUAGE": "ru",
-            "CHAT_CHANNEL_B_ID": "20",
-            "CHAT_CHANNEL_B_LANGUAGE": "en",
-            "IMPORTANT_CHANNEL_A_ID": "30",
-            "IMPORTANT_CHANNEL_A_LANGUAGE": "ru",
-            "IMPORTANT_CHANNEL_B_ID": "40",
-            "IMPORTANT_CHANNEL_B_LANGUAGE": "en",
+        groups = {
+            "@1/chat": [(10, "ru"), (20, "en")],
+            "@1/important": [(30, "ru"), (40, "en")],
         }
-        with patch.dict(os.environ, settings, clear=True):
-            groups = configured_channel_groups()
-            routes = build_group_translation_routes(groups)
-
-        self.assertEqual(
-            groups,
-            {
-                "chat": [(10, "ru"), (20, "en")],
-                "important": [(30, "ru"), (40, "en")],
-            },
-        )
+        routes = build_group_translation_routes(groups)
         self.assertEqual(
             {
                 (route.source_channel_id, route.target_channel_id)
@@ -117,22 +75,6 @@ class HelperTests(unittest.TestCase):
             },
             {(10, 20), (20, 10), (30, 40), (40, 30)},
         )
-
-    def test_configured_groups_reject_shared_channel_ids(self) -> None:
-        settings = {
-            "TRANSLATION_GROUPS": "chat,important",
-            "CHAT_CHANNEL_A_ID": "10",
-            "CHAT_CHANNEL_A_LANGUAGE": "ru",
-            "CHAT_CHANNEL_B_ID": "20",
-            "CHAT_CHANNEL_B_LANGUAGE": "en",
-            "IMPORTANT_CHANNEL_A_ID": "20",
-            "IMPORTANT_CHANNEL_A_LANGUAGE": "ru",
-            "IMPORTANT_CHANNEL_B_ID": "40",
-            "IMPORTANT_CHANNEL_B_LANGUAGE": "en",
-        }
-        with patch.dict(os.environ, settings, clear=True):
-            with self.assertRaisesRegex(ValueError, "only one translation group"):
-                configured_channel_groups()
 
     def test_route_builder_creates_every_direction_for_three_channels(self) -> None:
         routes = build_translation_routes([(10, "ru"), (20, "en"), (30, "de")])
@@ -441,13 +383,13 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         )
         return translator, fake_client, store
 
-    async def test_server_boundaries_for_legacy_routes_and_saved_messages(self) -> None:
+    async def test_server_boundaries_for_routes_and_saved_messages(self) -> None:
         _, client, store = self.make_translator()
         client.channels[10].guild = SimpleNamespace(id=1, unavailable=False)
         client.channels[20].guild = SimpleNamespace(id=1, unavailable=False)
         client.channels[30].guild = SimpleNamespace(id=2, unavailable=False)
         routes = routes_for_available_guilds(client, {
-            "legacy": [(10, "en"), (20, "de"), (30, "fr")],
+            "@1/chat": [(10, "en"), (20, "de"), (30, "fr")],
             "@2/incorrect": [(10, "en"), (30, "fr")],
         })
         self.assertEqual(
@@ -630,6 +572,75 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.channels[20].sent[0].content, "de:Hello")
         self.assertEqual(client.channels[30].sent[0].content, "Hello")
         self.assertEqual(requested, [["de", "en"]])
+
+    async def test_single_channel_translates_both_directions_and_tracks_edits(self) -> None:
+        calls = []
+
+        class DetectingTranslator:
+            def __init__(self, **kwargs):
+                pass
+
+            def translate_many(self, segments, targets):
+                text = segments[0]
+                calls.append((text, targets))
+                detected = {"Hello": "eng", "Hallo": "de", "Bonjour": "fr"}.get(text)
+                return TranslationBatch(detected, {
+                    language: [f"{language}:{text}"] for language in targets
+                })
+
+        translator, client, store = self.make_translator(translator_factory=DetectingTranslator)
+        translator.routes.clear()
+        translator.single_channels = {10: ("en", "de")}
+        source = make_source_message(client.channels[10], content="Hello", attachments=[object()])
+        await translator.on_message(source)
+        local = client.channels[10].sent[0]
+        self.assertEqual(local.content, "🌐 de:Hello")
+        self.assertIs(local.send_kwargs["reference"], source)
+        self.assertNotIn("files", local.send_kwargs)
+        self.assertEqual(calls, [("Hello", ["de", "en"])])
+
+        payload = SimpleNamespace(message_id=source.id, channel_id=10)
+        source.content = "Hallo"
+        await translator.on_raw_message_edit(payload)
+        self.assertEqual(local.content, "🌐 en:Hallo")
+        emoji = SimpleNamespace(id=None, name="👍")
+        await translator.on_raw_reaction_add(SimpleNamespace(user_id=1234, message_id=source.id, emoji=emoji))
+        self.assertEqual(local.reactions_added, [emoji])
+
+        source.content = "Bonjour"
+        await translator.on_raw_message_edit(payload)
+        self.assertTrue(local.deleted)
+        source.content = "Hello"
+        await translator.on_raw_message_edit(payload)
+        replacement = client.channels[10].sent[-1]
+        self.assertEqual(replacement.content, "🌐 de:Hello")
+        await translator.on_raw_message_delete(SimpleNamespace(message_id=source.id))
+        self.assertTrue(replacement.deleted)
+        self.assertIsNone(store.group_for_message(source.id))
+
+    async def test_single_channel_skips_unknown_and_protected_text_but_tracks_edits(self) -> None:
+        calls = []
+
+        class UncertainTranslator:
+            def __init__(self, **kwargs):
+                pass
+
+            def translate_many(self, segments, targets):
+                calls.append(segments[0])
+                detected = "de" if segments[0] == "Hallo" else None
+                return TranslationBatch(detected, {language: [f"{language}:{segments[0]}"] for language in targets})
+
+        translator, client, _ = self.make_translator(translator_factory=UncertainTranslator)
+        translator.routes.clear()
+        translator.single_channels = {10: ("en", "de")}
+        source = make_source_message(client.channels[10], content="ok")
+        await translator.on_message(source)
+        self.assertEqual(client.channels[10].sent, [])
+        source.content = "Hallo"
+        await translator.on_raw_message_edit(SimpleNamespace(message_id=source.id, channel_id=10))
+        self.assertEqual(client.channels[10].sent[0].content, "🌐 en:Hallo")
+        await translator.on_message(make_source_message(client.channels[10], message_id=124, content="`hello`"))
+        self.assertEqual(calls, ["ok", "Hallo"])
 
     async def test_invalid_batch_response_logs_failure_without_sending_copies(self) -> None:
         translator, client, store = self.make_translator(
@@ -1725,6 +1736,69 @@ class TranslatorConfigurationTests(unittest.TestCase):
 
 
 class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_single_channels_reload_and_verify_guilds(self) -> None:
+        from web.config_ui import save_configuration
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            client = FakeClient()
+            store = MessageStore(":memory:")
+            events = {}
+            translators = []
+
+            def save(entries):
+                save_configuration(path, {"groups": [], "single_channels": {"1": entries}})
+
+            def register(func):
+                events[func.__name__] = func
+                return func
+
+            def create_translator(*args, **kwargs):
+                translator = ChannelTranslator(*args, **kwargs)
+                translators.append(translator)
+                return translator
+
+            async def wait_for_singles(expected):
+                async def wait():
+                    while translators[0].single_channels != expected:
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(wait(), timeout=2)
+
+            async def start(_token):
+                await events["on_ready"]()
+                await wait_for_singles({10: ("en", "de")})
+                await events["on_message"](make_source_message(client.channels[10], message_id=101))
+                self.assertEqual(client.channels[10].sent[0].content, "🌐 en>de:Hello")
+                lock = translators[0].channel_queues[10]
+                save([{"id": "20", "languages": ["en", "fr"]}])
+                await wait_for_singles({20: ("en", "fr")})
+                await events["on_message"](make_source_message(client.channels[10], message_id=102))
+                await events["on_message"](make_source_message(client.channels[20], message_id=103))
+                self.assertEqual(len(client.channels[10].sent), 1)
+                self.assertEqual(client.channels[20].sent[0].content, "🌐 en>fr:Hello")
+                self.assertIs(translators[0].channel_queues[10], lock)
+                client.channels[20].guild = SimpleNamespace(id=2, unavailable=False)
+                with self.assertLogs("discord_translator", level="WARNING"):
+                    await events["on_guild_channel_create"](client.channels[20])
+                await wait_for_singles({})
+                await events["on_message"](make_source_message(client.channels[20], message_id=104))
+                self.assertEqual(len(client.channels[20].sent), 1)
+
+            startup_client = SimpleNamespace(
+                event=register, start=start, user=client.user,
+                get_channel=client.get_channel, fetch_channel=client.fetch_channel,
+            )
+            save([{"id": "10", "languages": ["en", "de"]}])
+            with patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token"}, clear=True), \
+                 patch("main.load_dotenv"), \
+                 patch("main.CHANNEL_SETTINGS_PATH", path), \
+                 patch("main.CHANNEL_SETTINGS_POLL_SECONDS", 0.01), \
+                 patch("main.configured_translator_factory", return_value=DirectionalTranslator), \
+                 patch("main.discord.Client", return_value=startup_client), \
+                 patch("main.ChannelTranslator", side_effect=create_translator), \
+                 patch("main.MessageStore", return_value=store):
+                await run_bot()
+
     async def test_saved_channel_changes_reload_without_restart(self) -> None:
         from web.config_ui import save_configuration
 
@@ -1821,14 +1895,14 @@ class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
                  patch("main.MessageStore", return_value=store):
                 await run_bot()
 
-    async def test_bot_blocks_cross_server_routes_and_legacy_synchronization(self) -> None:
+    async def test_bot_blocks_cross_server_routes_and_synchronization(self) -> None:
         client = FakeClient()
         client.channels[10].guild = SimpleNamespace(id=1, unavailable=False)
         client.channels[20].guild = SimpleNamespace(id=1, unavailable=False)
         client.channels[30].guild = SimpleNamespace(id=2, unavailable=False)
         store = MessageStore(":memory:")
-        legacy_group = store.create_group(800, 10)
-        store.add_copy(legacy_group, 801, 30)
+        group_id = store.create_group(800, 10)
+        store.add_copy(group_id, 801, 30)
         events = {}
 
         def register(func):
@@ -1857,7 +1931,7 @@ class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token"}, clear=True), \
              patch("main.load_dotenv"), \
-             patch("main.load_channel_groups", return_value={"legacy": [(10, "en"), (20, "de"), (30, "fr")]}), \
+             patch("main.load_channel_settings", return_value=ChannelSettings({"@1/chat": [(10, "en"), (20, "de"), (30, "fr")]}, {})), \
              patch("main.configured_translator_factory", return_value=DirectionalTranslator), \
              patch("main.discord.Client", return_value=startup_client), \
              patch("main.MessageStore", return_value=store):
@@ -1871,7 +1945,7 @@ class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
             "MESSAGE_STORE_PATH": ":memory:",
         }
         with patch.dict(os.environ, settings, clear=True), patch("main.load_dotenv"), \
-             patch("main.load_channel_groups", return_value={"chat": [(10, "en"), (20, "de")]}), \
+             patch("main.load_channel_settings", return_value=ChannelSettings({"@1/chat": [(10, "en"), (20, "de")]}, {})), \
              patch("main.discord.Client", return_value=client), patch("main.ChannelTranslator") as channel_translator:
             channel_translator.return_value.close = AsyncMock()
             await run_bot()
@@ -1888,7 +1962,7 @@ class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
             "MESSAGE_STORE_PATH": ":memory:",
         }
         with patch.dict(os.environ, settings, clear=True), patch("main.load_dotenv"), \
-             patch("main.load_channel_groups", return_value={"chat": [(10, "en"), (20, "de")]}), \
+             patch("main.load_channel_settings", return_value=ChannelSettings({"@1/chat": [(10, "en"), (20, "de")]}, {})), \
              patch("main.discord.Client", return_value=client), patch("main.ChannelTranslator") as channel_translator:
             channel_translator.return_value.close = AsyncMock()
             await run_bot()
