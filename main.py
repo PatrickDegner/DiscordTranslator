@@ -48,6 +48,25 @@ TRANSLATION_SEGMENT_MARKER = "<|DT_SEGMENT|>"
 CHANNEL_SETTINGS_POLL_SECONDS = 20.0
 PROVIDER_RETRY_MAX_DELAY = 30.0
 TRANSLATE_FROM_HERE_LIMIT = 10
+TRANSLATE_MESSAGE_NAME = "Translate message"
+TRANSLATE_MESSAGE_LOCALIZATIONS = {
+    "zh-CN": "翻译消息",
+    "zh-TW": "翻譯訊息",
+    "hi": "संदेश का अनुवाद करें",
+    "es-ES": "Traducir mensaje",
+    "es-419": "Traducir mensaje",
+    "fr": "Traduire le message",
+    "pt-BR": "Traduzir mensagem",
+    "ru": "Перевести сообщение",
+    "id": "Terjemahkan pesan",
+    "de": "Nachricht übersetzen",
+    "ja": "メッセージを翻訳",
+    "ko": "메시지 번역",
+    "tr": "Mesajı çevir",
+    "vi": "Dịch tin nhắn",
+    "it": "Traduci messaggio",
+    "pl": "Przetłumacz wiadomość",
+}
 CONTEXT_RECENT_MESSAGES = 3
 CONTEXT_MESSAGE_CHARACTERS = 500
 T = TypeVar("T")
@@ -2392,7 +2411,7 @@ def register_discord_commands(
                 chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
             )
 
-    tree.add_command(app_commands.ContextMenu(name="Translate privately", callback=translate_selected))
+    tree.add_command(app_commands.ContextMenu(name=TRANSLATE_MESSAGE_NAME, callback=translate_selected))
 
     @app_commands.guild_only()
     async def translate_from_here(interaction: discord.Interaction, message: discord.Message) -> None:
@@ -2481,9 +2500,32 @@ async def sync_discord_commands(client: discord.Client, tree: app_commands.Comma
     application_id = client.application_id
     if application_id is None:
         raise RuntimeError("Discord application ID is not available.")
+    registered = await client.http.get_global_commands(application_id)
+    legacy = next(
+        (command for command in registered
+         if command["name"] == "Translate privately" and command["type"] == discord.AppCommandType.message.value),
+        None,
+    )
+    existing = any(
+        command["name"] == TRANSLATE_MESSAGE_NAME and command["type"] == discord.AppCommandType.message.value
+        for command in registered
+    )
     # Bulk synchronization would remove unrelated global commands.
+    translation_synced = False
     for command in tree.get_commands():
-        await client.http.upsert_global_command(application_id, command.to_dict(tree))
+        payload = command.to_dict(tree)
+        if command.name == TRANSLATE_MESSAGE_NAME and command.type == discord.AppCommandType.message:
+            payload["name_localizations"] = TRANSLATE_MESSAGE_LOCALIZATIONS
+            if legacy is not None and not existing:
+                await client.http.edit_global_command(application_id, int(legacy["id"]), payload)
+                legacy = None
+                translation_synced = True
+                continue
+        await client.http.upsert_global_command(application_id, payload)
+        if command.name == TRANSLATE_MESSAGE_NAME and command.type == discord.AppCommandType.message:
+            translation_synced = True
+    if legacy is not None and translation_synced:
+        await client.http.delete_global_command(application_id, int(legacy["id"]))
 
 
 class DiscoveryServer(Protocol):

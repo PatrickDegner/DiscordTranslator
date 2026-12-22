@@ -140,7 +140,7 @@ translation commands do not include conversation context.
 
 ## Private translations
 
-- **Translate privately** translates the selected message; **Translate from
+- **Translate message** translates the selected message; **Translate from
   here** includes that message and up to nine newer messages existing when the
   command was invoked, in chronological order.
 - Only the requester sees the result. Empty messages count toward the limit;
@@ -149,6 +149,8 @@ translation commands do not include conversation context.
   Translation can stop early if the private interaction expires.
 - The saved `/translation-language` override takes precedence over Discord's
   interaction locale. Regional variants are reduced to language codes.
+- The **Translate message** menu name follows the user's Discord language for
+  supported locales and falls back to English. Translation replies remain private.
 - Commands work in servers, not DMs. Global commands are registered at bot
   startup and may take time to appear. Same-named global commands are updated;
   other global commands are left alone.

@@ -2466,13 +2466,83 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(store.close)
         client = discord.Client(intents=discord.Intents.default(), application_id=123)
         tree = register_discord_commands(client, SimpleNamespace(store=store, glossaries={}))
-        with patch.object(client.http, "upsert_global_command", new_callable=AsyncMock) as upsert, \
+        with patch.object(client.http, "get_global_commands", new_callable=AsyncMock, return_value=[]) as get_commands, \
+             patch.object(client.http, "upsert_global_command", new_callable=AsyncMock) as upsert, \
+             patch.object(client.http, "delete_global_command", new_callable=AsyncMock) as delete, \
              patch.object(client.http, "bulk_upsert_global_commands", new_callable=AsyncMock) as bulk:
             await sync_discord_commands(client, tree)
         self.assertEqual(upsert.await_count, 3)
         self.assertEqual({call.args[1]["name"] for call in upsert.await_args_list},
-                         {"translation-language", "Translate privately", "Translate from here"})
+                         {"translation-language", "Translate message", "Translate from here"})
+        payload = next(call.args[1] for call in upsert.await_args_list if call.args[1]["name"] == "Translate message")
+        self.assertEqual(payload["name_localizations"]["de"], "Nachricht übersetzen")
+        self.assertEqual(payload["name_localizations"]["ru"], "Перевести сообщение")
+        self.assertEqual(payload["name_localizations"]["fr"], "Traduire le message")
+        self.assertEqual(set(payload["name_localizations"]), {
+            "zh-CN", "zh-TW", "hi", "es-ES", "es-419", "fr", "pt-BR", "ru", "id",
+            "de", "ja", "ko", "tr", "vi", "it", "pl",
+        })
+        self.assertTrue(all(1 <= len(name) <= 32 for name in payload["name_localizations"].values()))
+        self.assertNotIn("nl", payload["name_localizations"])
+        get_commands.assert_awaited_once_with(123)
+        delete.assert_not_awaited()
         bulk.assert_not_awaited()
+
+    async def test_command_sync_renames_old_message_command_without_deleting_others(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        client = discord.Client(intents=discord.Intents.default(), application_id=123)
+        tree = register_discord_commands(client, SimpleNamespace(store=store, glossaries={}))
+        commands = [
+            {"id": "456", "name": "Translate privately", "type": 3},
+            {"id": "789", "name": "Unrelated", "type": 3},
+        ]
+        with patch.object(client.http, "get_global_commands", new_callable=AsyncMock, return_value=commands), \
+             patch.object(client.http, "edit_global_command", new_callable=AsyncMock) as edit, \
+             patch.object(client.http, "upsert_global_command", new_callable=AsyncMock) as upsert, \
+             patch.object(client.http, "delete_global_command", new_callable=AsyncMock) as delete:
+            await sync_discord_commands(client, tree)
+        self.assertEqual(edit.await_count, 1)
+        self.assertEqual(edit.await_args.args[:2], (123, 456))
+        self.assertEqual(edit.await_args.args[2]["name"], "Translate message")
+        self.assertEqual(edit.await_args.args[2]["name_localizations"]["de"], "Nachricht übersetzen")
+        self.assertEqual(upsert.await_count, 2)
+        delete.assert_not_awaited()
+
+    async def test_command_sync_removes_only_legacy_when_new_command_already_exists(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        client = discord.Client(intents=discord.Intents.default(), application_id=123)
+        tree = register_discord_commands(client, SimpleNamespace(store=store, glossaries={}))
+        commands = [
+            {"id": "456", "name": "Translate privately", "type": 3},
+            {"id": "789", "name": "Translate message", "type": 3},
+            {"id": "999", "name": "Translate privately", "type": 2},
+        ]
+        with patch.object(client.http, "get_global_commands", new_callable=AsyncMock, return_value=commands), \
+             patch.object(client.http, "edit_global_command", new_callable=AsyncMock) as edit, \
+             patch.object(client.http, "upsert_global_command", new_callable=AsyncMock) as upsert, \
+             patch.object(client.http, "delete_global_command", new_callable=AsyncMock) as delete:
+            await sync_discord_commands(client, tree)
+        self.assertEqual(upsert.await_count, 3)
+        edit.assert_not_awaited()
+        delete.assert_awaited_once_with(123, 456)
+
+    async def test_failed_command_registration_does_not_delete_legacy_command(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        client = discord.Client(intents=discord.Intents.default(), application_id=123)
+        tree = register_discord_commands(client, SimpleNamespace(store=store, glossaries={}))
+        commands = [
+            {"id": "456", "name": "Translate privately", "type": 3},
+            {"id": "789", "name": "Translate message", "type": 3},
+        ]
+        with patch.object(client.http, "get_global_commands", new_callable=AsyncMock, return_value=commands), \
+             patch.object(client.http, "upsert_global_command", new_callable=AsyncMock, side_effect=RuntimeError("failed")), \
+             patch.object(client.http, "delete_global_command", new_callable=AsyncMock) as delete:
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                await sync_discord_commands(client, tree)
+        delete.assert_not_awaited()
 
     async def test_preference_and_private_translation(self) -> None:
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
@@ -2488,7 +2558,7 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
             )
             tree = register_discord_commands(client, translator)
             language = tree.get_command("translation-language")
-            translate = tree.get_command("Translate privately", type=discord.AppCommandType.message)
+            translate = tree.get_command("Translate message", type=discord.AppCommandType.message)
             self.assertIsNotNone(language)
             self.assertIsNotNone(translate)
             interaction = SimpleNamespace(
@@ -2530,7 +2600,7 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
         client = discord.Client(intents=discord.Intents.none())
         translator = SimpleNamespace(store=store, glossaries={}, translate_message=AsyncMock(side_effect=RuntimeError("failed")))
         tree = register_discord_commands(client, translator)
-        command = tree.get_command("Translate privately", type=discord.AppCommandType.message)
+        command = tree.get_command("Translate message", type=discord.AppCommandType.message)
         interaction = SimpleNamespace(
             user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.american_english,
             response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
