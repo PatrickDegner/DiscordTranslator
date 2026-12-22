@@ -1,8 +1,10 @@
 import asyncio
 import http.client
+import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,6 +46,96 @@ def write_oauth_settings(path: Path, owner_id: str = "456") -> None:
         "ADMIN_WEB_PORT=8484\n",
         encoding="utf-8",
     )
+
+
+class DashboardBrowserTests(unittest.TestCase):
+    def test_glossary_fields_survive_language_changes(self) -> None:
+        candidates = [
+            shutil.which("chromium"), shutil.which("chromium-browser"), shutil.which("google-chrome"),
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        ]
+        browser = next((path for path in candidates if path and Path(path).is_file()), None)
+        if not browser:
+            self.skipTest("Chrome, Chromium, or Edge is required for the dashboard browser test")
+
+        fixture = """
+        <script>
+        window.fetch = async path => {
+          const responses = {
+            "/api/servers": {servers: [{id: "1", name: "Example"}]},
+            "/api/languages": {languages: []},
+            "/api/settings": {groups: [], single_channels: [], glossary: [{
+              source_language: "en", target_language: "de", source_term: "quest", target_term: "Aufgabe"
+            }]},
+            "/api/access-users": {users: []},
+            "/api/channels": {servers: []}
+          };
+          return new Response(JSON.stringify(responses[path]), {status: 200});
+        };
+        </script>
+        """
+        check = """
+        <script>
+        const timer = setInterval(() => {
+          if (document.querySelector("#save").disabled) return;
+          clearInterval(timer);
+          const source = document.querySelector(".source_term");
+          const target = document.querySelector(".target_term");
+          if (!source || !target) { document.body.dataset.testResult = "missing"; return; }
+          source.value = "adventure";
+          const language = document.querySelector("#ui-language");
+          for (const locale of ["de", "ru", "en"]) {
+            language.value = locale;
+            language.dispatchEvent(new Event("change", {bubbles: true}));
+          }
+          document.body.dataset.testResult =
+            source.isConnected && target.isConnected && source.value === "adventure" &&
+            target.value === "Aufgabe" ? "pass" : "lost";
+        }, 10);
+        </script>
+        """
+        html = HTML_PATH.read_text(encoding="utf-8").replace("</head>", fixture + "</head>")
+        html = html.replace("</body>", check + "</body>")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/":
+                    data = html.encode("utf-8")
+                    content_type = "text/html; charset=utf-8"
+                elif self.path == "/i18n.js":
+                    data = I18N_PATH.read_bytes()
+                    content_type = "text/javascript; charset=utf-8"
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as profile:
+                result = subprocess.run(
+                    [browser, "--headless", "--disable-gpu", "--no-first-run",
+                     f"--user-data-dir={profile}", "--virtual-time-budget=5000", "--dump-dom",
+                     f"http://127.0.0.1:{server.server_port}/"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue('data-test-result="pass"' in result.stdout,
+                                "Glossary fields were missing or lost their values after changing language")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
 
 
 class ConfigTests(unittest.TestCase):
