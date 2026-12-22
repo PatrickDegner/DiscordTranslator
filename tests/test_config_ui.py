@@ -1043,6 +1043,28 @@ class ServerScopeTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/settings", "owner", "2")[1]["single_channels"],
                          second["single_channels"])
 
+    def test_glossaries_are_scoped_and_preserved_for_old_clients(self) -> None:
+        first = [{"source_language": "en", "target_language": "de",
+                  "source_term": "quest", "target_term": "Aufgabe"}]
+        second = [{"source_language": "fr", "target_language": "ru",
+                   "source_term": "chat", "target_term": "кот"}]
+        self.assertEqual(self.request("POST", "/api/settings", "helper", "1", {
+            "groups": [], "glossary": first,
+        })[0], 200)
+        self.assertEqual(self.request("POST", "/api/settings", "owner", "2", {
+            "groups": [], "glossary": second,
+        })[0], 200)
+        self.assertEqual(self.request("GET", "/api/settings", "helper", "1")[1]["glossary"], first)
+        self.assertEqual(self.request("GET", "/api/settings", "helper", "2")[0], 403)
+        self.assertEqual(self.request("POST", "/api/settings", "helper", "1", {"groups": []})[0], 200)
+        self.assertEqual(self.request("GET", "/api/settings", "helper", "1")[1]["glossary"], first)
+        self.assertEqual(self.request("GET", "/api/settings", "owner", "2")[1]["glossary"], second)
+        before = self.env_path.with_name("settings.json").read_bytes()
+        self.assertEqual(self.request("POST", "/api/settings", "helper", "1", {
+            "groups": [], "glossary": [{**first[0], "target_term": ""}],
+        })[0], 400)
+        self.assertEqual(self.env_path.with_name("settings.json").read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

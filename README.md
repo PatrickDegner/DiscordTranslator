@@ -17,6 +17,12 @@ Google Cloud Translation is not currently integrated.
   and servers stay independent.
 - **Single-channel translation:** Translate in both directions between two
   languages in one channel, independently of channel groups.
+- **Per-channel controls:** Pause translation or disable in-channel replies
+  for individual configured channels.
+- **On-demand translation:** Privately translate one message or up to ten
+  consecutive messages using your Discord language or a saved override.
+- **Per-server glossaries:** Supply preferred translations for terms and
+  language pairs.
 - **Local configuration UI:** Discover visible Discord channels, search a list
   of 30 common languages, and add channels with **+ Channel hinzufügen**.
 - **Multilingual website:** Switch between German, English, and Russian. The
@@ -25,12 +31,15 @@ Google Cloud Translation is not currently integrated.
 - **Per-server access:** The primary admin can grant other Discord users access
   to selected servers in the website.
 - **Conversation sync:** Forward attachments, mirror reactions, and propagate
-  edits and deletions. Replies include a quoted excerpt of the original.
+  edits and deletions. Replies link to the translated parent when available.
+- **Public threads:** Mirror messages in public threads across grouped channels.
+  Private threads are never mirrored.
 - **Fewer API requests:** Skip translation for emoji-only, link-only,
   numeric-only, and other non-text messages. Recognized links, Discord markup,
   and formatted code are preserved outside translation requests.
-- **Retries:** Retry temporary Gemini 503 errors, optionally using a fallback
-  model, and queue Discord 429 responses that escape discord.py's own retries.
+- **Retries:** Retry temporary provider failures with bounded backoff, optionally
+  using a Gemini fallback model, and queue Discord 429 responses that escape
+  discord.py's own retries.
 
 ## Requirements
 
@@ -179,10 +188,14 @@ Give it access to all channels you want to connect:
 | Send Messages | Post translated messages. |
 | Attach Files | Forward uploaded files and GIFs. |
 | Add Reactions | Mirror reactions. |
+| Create Public Threads | Create mirrored threads in grouped channels. |
+| Send Messages in Threads | Send translations in threads. |
 | Manage Webhooks | Optional: post with the original author's name and avatar. |
 | Manage Messages | Optional: delete an original user message when a tracked copy is deleted elsewhere. |
 
 Without **Manage Webhooks**, translations are sent as the bot instead.
+Native replies are also sent as the bot, with the original author's name in
+the message, because Discord webhooks cannot send native replies.
 
 ### 4. Choose channels and languages
 
@@ -207,6 +220,13 @@ python -m web.config_ui
    to a group or another single-channel translation.
 7. Select **Einstellungen speichern**. The running bot reloads both kinds of
    channel settings within a few seconds; no restart is needed.
+
+For each configured channel, **Pause translation** prevents new translations
+both from and to that channel. **Show local translations in this channel**
+controls the bot's in-channel replies; turning it off for a single-channel
+translation disables that translation until it is turned back on. Existing
+tracked messages can still synchronize reactions and deletions. Translations
+already in progress can finish after a setting changes.
 
 The UI listens on `ADMIN_WEB_HOST:ADMIN_WEB_PORT`, requires the configured
 Discord owner or an owner-approved user to sign in, and writes channel settings
@@ -269,8 +289,9 @@ bounded in-memory cache, which is cleared when the bot stops. Retries may requir
 additional requests. Check the selected provider's privacy terms and pricing
 before use.
 
-Reactions are mirrored through Discord without a translation request. Translated
-replies include a plain-text quote rather than a native Discord reply bar.
+Reactions are mirrored through Discord without a translation request. Replies
+use a native Discord reply when the parent has a tracked copy in the target
+channel; otherwise they include a plain-text quote.
 Message associations are stored in SQLite so edits, reactions, and deletions
 can continue to synchronize after a restart. In-channel translations are updated
 or removed when the original is edited and participate in the same synchronization.
@@ -280,14 +301,66 @@ removing older associations would stop those messages from synchronizing edits,
 reactions, and deletions. Deleting any tracked message removes the rest of its
 group when permissions allow.
 
+When someone posts in a public thread under a grouped channel, the bot creates
+corresponding public threads under the other active channels as needed. Messages
+can then be translated in either direction. Public threads under single-channel
+translations inherit their parent's languages and controls. Thread associations
+survive restarts; private threads are ignored. Thread names and archive, lock,
+and deletion state are not synchronized. Existing threads remain if a channel
+is paused or removed. The bot needs access to each thread and its parent.
+
+### Translate a message privately
+
+Select **Apps → Translate privately** from a message's context menu to receive
+its translation as a private response, even outside configured translation
+channels. **Apps → Translate from here** privately translates the selected
+message and up to nine newer messages that existed when you invoked the command,
+in chronological order. If more messages exist, only the first ten are included.
+You need permission to view the channel and read its history; the bot also needs
+history access. Empty messages count toward the limit, and attachments are not
+translated. Only the requesting user can see the results.
+
+Both commands use your Discord language from the interaction by default,
+normalized to its language code (regional variants are not preserved). Use
+`/translation-language` with a language name or ISO 639 code to override it, or
+`/translation-language clear` to return to the Discord language. Overrides are
+stored in the SQLite database. The selected text is sent to the configured
+provider; each text message can cause a separate request. Translation may stop
+early if Discord's private interaction response expires. Commands work in
+servers, not direct messages.
+
+The bot registers its global Discord application commands at startup; Discord
+may take time to make them available. It updates commands with the same names
+but leaves other global commands untouched.
+
+### Glossary
+
+Add up to 100 source-language, target-language, source-term, and target-term
+entries in the selected server's configuration. Use the same source and target
+term to request that a name remain unchanged. The glossary applies to automatic,
+edited, and on-demand translations on that server. Entries are sent to the
+selected provider with the text; the model applies them on a best-effort basis.
+Protected code, links, and Discord markup remain outside translation requests.
+
+For example:
+
+| Source language | Target language | Source term | Target term |
+| --- | --- | --- | --- |
+| English | German | quest | Aufgabe |
+| German | English | Gilde | guild |
+| English | German | Moonhaven | Moonhaven |
+
+Entries apply in the specified direction only.
+
 ## Retries and limits
 
 | Situation | Behavior |
 | --- | --- |
 | Discord HTTP 429 | discord.py normally handles the limit. If a 429 reaches the bot, the affected request stays in an in-memory queue and retries until success or a different error. It waits at least 15 seconds, or longer if Discord specifies a longer delay. |
-| Gemini HTTP 503 | Up to three attempts per model, with approximately 2- and 4-second waits plus jitter. After three primary-model 503s, the optional fallback gets up to three attempts. |
-| Other Gemini errors | Errors such as HTTP 429 and network timeouts are not retried and do not trigger the fallback. |
-| OpenAI errors | API and network errors are not retried; the Gemini fallback does not apply. |
+| Gemini HTTP 429, 500, 502, 503 or 504; network errors | Up to three attempts, with approximately 2- and 4-second waits plus jitter. After three consecutive primary-model 503s, the optional fallback gets up to three attempts. |
+| OpenAI rate limits, HTTP 500, 502, 503 or 504; network errors | Up to three attempts with the same backoff. Only recognized rate-limit responses are retried; quota and billing errors are not. |
+| Provider Retry-After | A valid delay is respected. If it exceeds 30 seconds or is invalid, the request fails rather than retrying early. |
+| Other provider errors | Not retried. The Gemini fallback only applies to three consecutive 503 responses. |
 
 If translation fails, it is logged as failed and is not delivered. Each new
 Gemini translation starts with the primary model. Other translations wait
@@ -305,9 +378,9 @@ requests are in memory and are lost when the bot stops or restarts.
 | Channel missing in the UI | Confirm the bot is invited and can **View Channel**, then select **Discord-Channels laden**. Previously saved but invisible channels remain marked in the UI. |
 | Gemini HTTP 404 | Check the model ID, API version support, and model availability to your key. Environment variables override `.env`. |
 | Gemini HTTP 503 | The service reported that it was unavailable. The bot retries and can switch to the configured fallback; both models may still fail. |
-| Gemini HTTP 429 | Check the Gemini project's quota and rate limits. This is separate from the Discord 429 queue. |
+| Gemini HTTP 429 | Check the Gemini project's quota and rate limits. Retries are bounded and separate from the Discord 429 queue. |
 | OpenAI HTTP 401 or 404 | Check the API key and model availability for the OpenAI project. |
-| OpenAI HTTP 429 | Check the logged reason: API credit balance, spending or usage limits, or request rate limits. If no reason is available, check all three in the OpenAI platform. ChatGPT subscriptions do not provide API credits. Failed translations are not automatically resent. |
+| OpenAI HTTP 429 | Check the logged reason: API credit balance, spending or usage limits, or request rate limits. If no reason is available, check all three in the OpenAI platform. ChatGPT subscriptions do not provide API credits. Retries are bounded; quota and billing errors are not retried. |
 | Voice dependency warnings | PyNaCl and davey are for voice support; this text bot does not require voice. |
 | Bot does not see message text | Enable **Message Content Intent** and verify channel permissions. |
 

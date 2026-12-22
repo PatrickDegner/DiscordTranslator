@@ -20,7 +20,7 @@ import discord
 import pycountry
 from dotenv import dotenv_values
 
-from main import channel_groups_from_ui, channel_settings_from_data, single_channels_from_ui
+from main import channel_groups_from_ui, channel_settings_from_data, glossary_from_ui, single_channels_from_ui
 
 
 WEB_ROOT = Path(__file__).resolve().parent
@@ -681,6 +681,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
                     self.send_json(200, {
                         "groups": data.get("servers", {}).get(server_id, []),
                         "single_channels": data.get("single_channels", {}).get(server_id, []),
+                        "glossary": data.get("glossaries", {}).get(server_id, []),
                     })
             except (ValueError, OSError) as exc:
                 self.send_json(500, {"error": str(exc)})
@@ -755,6 +756,9 @@ class ConfigHandler(BaseHTTPRequestHandler):
                         if any(channel_id not in visible for channel_id in parsed_singles):
                             raise ValueError("Alle Channels müssen auf diesem Server sichtbar sein.")
                         saved.setdefault("single_channels", {})[server_id] = singles
+                    if "glossary" in data:
+                        glossary_from_ui(data["glossary"])
+                        saved.setdefault("glossaries", {})[server_id] = data["glossary"]
                     saved.setdefault("servers", {})[server_id] = groups
                     save_configuration(self.server.channels_path, saved)
         except (ValueError, UnicodeDecodeError) as exc:

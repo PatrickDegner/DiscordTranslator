@@ -2,33 +2,44 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import ExitStack
+from datetime import timedelta
 import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
 from main import (
     GeminiTranslator,
     OpenAITranslator,
+    ChannelOptions,
+    GlossaryEntry,
     ChannelSettings,
     ChannelTranslator,
     MessageStore,
     SingleChannel,
     TranslationClient,
     TranslationBatch,
+    TranslatedMessage,
     TranslationRoute,
     build_group_translation_routes,
     build_translation_routes,
     channel_settings_from_data,
+    glossary_from_ui,
     configured_translator_factory,
     log_bot_ready,
     message_group_in_guild,
+    provider_retry_delay,
+    register_discord_commands,
+    sync_discord_commands,
+    translate_before_interaction_expires,
     retry_discord_request,
     routes_for_available_guilds,
     run_bot,
@@ -40,6 +51,37 @@ from main import (
 
 
 class HelperTests(unittest.TestCase):
+    def test_retry_after_accepts_http_dates_and_rejects_invalid_values(self) -> None:
+        with patch("main.time.time", return_value=1000000000), patch("main.random.uniform", return_value=0):
+            self.assertEqual(provider_retry_delay(0, {"Retry-After": "Sun, 09 Sep 2001 01:46:50 GMT"}), 10)
+            self.assertEqual(provider_retry_delay(0, {"Retry-After": "Sun, 09 Sep 2001 01:46:30 GMT"}), 2)
+            self.assertIsNone(provider_retry_delay(0, {"Retry-After": "not-a-date"}))
+
+    def test_glossary_validates_and_normalizes_terms(self) -> None:
+        entry = {"source_language": "English", "target_language": "de",
+                 "source_term": "  quest  ", "target_term": "Aufgabe"}
+        self.assertEqual(glossary_from_ui([entry]), (GlossaryEntry("en", "de", "quest", "Aufgabe"),))
+        for entries in ([entry, {**entry, "source_term": "QUEST"}],
+                        [{**entry, "target_language": "not-a-language"}],
+                        [{**entry, "target_term": ""}]):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                glossary_from_ui(entries)
+
+    def test_channel_options_default_and_validate(self) -> None:
+        data = {"servers": {"1": [{"name": "chat", "channels": [
+            {"id": "10", "language": "en", "paused": True, "local_translation": False},
+            {"id": "20", "language": "de"},
+        ]}]}, "single_channels": {"1": [{"id": "30", "languages": ["en", "de"]}]}}
+        settings = channel_settings_from_data(data)
+        self.assertEqual(settings.options, {
+            10: ChannelOptions(paused=True, local_translation=False),
+            20: ChannelOptions(),
+            30: ChannelOptions(),
+        })
+        data["servers"]["1"][0]["channels"][0]["paused"] = "false"
+        with self.assertRaises(ValueError):
+            channel_settings_from_data(data)
+
     def test_single_channel_settings_reject_cross_server_duplicates_and_bad_server_ids(self) -> None:
         entry = {"id": "10", "languages": ["en", "de"]}
         self.assertEqual(
@@ -397,6 +439,55 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
             translator_factory=batch_factory,
         )
         return translator, fake_client, store
+
+    async def test_local_translation_can_be_disabled(self) -> None:
+        class GermanTranslator:
+            def __init__(self, *, source: str, target: str) -> None:
+                pass
+
+            def translate(self, text: str) -> str:
+                return text
+
+            def translate_many(self, segments: list[str], targets: list[str]) -> TranslationBatch:
+                return TranslationBatch("de", {target: [f"{target}:{part}" for part in segments]
+                                               for target in targets})
+
+        translator, client, _ = self.make_translator(
+            channels=[(10, "en"), (20, "ru")], translator_factory=GermanTranslator,
+        )
+        translator.channel_options[10] = ChannelOptions(local_translation=False)
+        await translator.on_message(make_source_message(client.channels[10], content="Hallo"))
+        self.assertEqual(len(client.channels[20].sent), 1)
+        self.assertEqual(client.channels[10].sent, [])
+
+        translator.single_channels[30] = ("en", "de")
+        translator.channel_options[30] = ChannelOptions(local_translation=False)
+        await translator.on_message(make_source_message(client.channels[30], message_id=321))
+        self.assertEqual(client.channels[30].sent, [])
+
+    async def test_cache_is_partitioned_by_glossary(self) -> None:
+        calls = []
+
+        class GlossaryTranslator:
+            def __init__(self, *, source: str, target: str) -> None:
+                pass
+
+            def translate(self, text: str) -> str:
+                return text
+
+            def translate_many(self, segments, targets, *, glossary=()):
+                calls.append(glossary)
+                return TranslationBatch("en", {
+                    target: [glossary[0].target_term for _ in segments] for target in targets
+                })
+
+        translator, _, _ = self.make_translator(translator_factory=GlossaryTranslator)
+        first = (GlossaryEntry("en", "de", "quest", "Aufgabe"),)
+        second = (GlossaryEntry("en", "de", "quest", "Mission"),)
+        self.assertEqual((await translator.translate_message("quest", "en", ["de"], glossary=first)).translations["de"], "Aufgabe")
+        self.assertEqual((await translator.translate_message("quest", "en", ["de"], glossary=second)).translations["de"], "Mission")
+        await translator.translate_message("quest", "en", ["de"], glossary=first)
+        self.assertEqual(calls, [first, second])
 
     async def test_server_boundaries_for_routes_and_saved_messages(self) -> None:
         _, client, store = self.make_translator()
@@ -992,7 +1083,7 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.channels[10].sent[0].content, "de>en:Hallo")
         self.assertEqual(client.channels[20].sent[0].content, "de>ru:Hallo")
 
-    async def test_reply_uses_reply_author_webhook_and_quotes_parent(self) -> None:
+    async def test_reply_references_translated_parent_without_mentions(self) -> None:
         translator, client, store = self.make_translator(
             channels=[(10, "en"), (20, "ru")],
         )
@@ -1011,15 +1102,18 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         translated_reply = client.channels[20].sent[1]
         self.assertEqual(
             translated_reply.content,
-            "> **Tester:** Parent\nen>ru:A reply",
+            "**Acaer**\nen>ru:A reply",
         )
-        self.assertEqual(translated_reply.send_kwargs["username"], "Acaer")
-        self.assertNotIn("reference", translated_reply.send_kwargs)
+        reference = translated_reply.send_kwargs["reference"]
+        self.assertEqual(reference.message_id, client.channels[20].sent[0].id)
+        self.assertEqual(reference.channel_id, 20)
+        self.assertFalse(translated_reply.send_kwargs["mention_author"])
         group = store.group_for_message(reply.id)
         self.assertIsNotNone(group)
         self.assertTrue(group[1][1].is_reply)
+        self.assertTrue(group[1][1].is_native_reply)
 
-    async def test_edit_preserves_reply_author_and_parent_quote(self) -> None:
+    async def test_edit_preserves_native_reply_format(self) -> None:
         translator, client, _ = self.make_translator(
             channels=[(10, "en"), (20, "ru")],
         )
@@ -1042,9 +1136,164 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             translated_reply.content,
-            "> **Tester:** Parent\nen>ru:After",
+            "**Acaer**\nen>ru:After",
         )
-        self.assertEqual(translated_reply.send_kwargs["username"], "Acaer")
+        self.assertEqual(translated_reply.send_kwargs["reference"].message_id, client.channels[20].sent[0].id)
+
+    async def test_reply_quotes_when_parent_has_no_tracked_copy(self) -> None:
+        translator, client, _ = self.make_translator(channels=[(10, "en"), (20, "ru")])
+        parent = make_source_message(client.channels[10], message_id=100, content="Parent")
+        reply = make_source_message(
+            client.channels[10], message_id=101, content="Answer",
+            reference=SimpleNamespace(message_id=parent.id, resolved=parent),
+        )
+        await translator.on_message(reply)
+        sent = client.channels[20].sent[0]
+        self.assertEqual(sent.content, "> **Tester:** Parent\nen>ru:Answer")
+        self.assertNotIn("reference", sent.send_kwargs)
+
+    async def test_reply_waits_for_pending_parent_before_linking(self) -> None:
+        translator, client, _ = self.make_translator(channels=[(10, "en"), (20, "ru")])
+        started = asyncio.Event()
+        release = asyncio.Event()
+        webhook = FakeWebhook(client.channels[20], name="Channel Translator")
+        original_send = webhook.send
+
+        async def delayed_send(content: str = "", **kwargs: object) -> FakeMessage:
+            started.set()
+            await release.wait()
+            return await original_send(content, **kwargs)
+
+        webhook.send = delayed_send
+        client.channels[20].available_webhooks.append(webhook)
+        parent = make_source_message(client.channels[10], message_id=100, content="Parent")
+        reply = make_source_message(
+            client.channels[10], message_id=101, content="Reply",
+            reference=SimpleNamespace(message_id=parent.id, resolved=parent),
+        )
+        parent_task = asyncio.create_task(translator.on_message(parent))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        reply_task = asyncio.create_task(translator.on_message(reply))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(parent_task, reply_task), timeout=2)
+        parent_copy, reply_copy = client.channels[20].sent
+        self.assertEqual(reply_copy.send_kwargs["reference"].message_id, parent_copy.id)
+
+    async def test_public_threads_mirror_messages_and_reuse_mapping(self) -> None:
+        translator, client, store = self.make_translator(channels=[(10, "en"), (20, "ru")])
+        guild = SimpleNamespace(id=1, unavailable=False)
+        source_data = FakeChannel(1000)
+        target_data = FakeChannel(2000)
+        source = Mock(spec=discord.Thread)
+        source.id = 1000
+        source.parent_id = 10
+        source.guild = guild
+        source.type = discord.ChannelType.public_thread
+        source.name = "Discussion"
+        source.messages = source_data.messages
+        source.fetch_message = AsyncMock(side_effect=source_data.fetch_message)
+        source.send = AsyncMock(side_effect=source_data.send)
+        target = Mock(spec=discord.Thread)
+        target.id = 2000
+        target.parent_id = 20
+        target.guild = guild
+        target.type = discord.ChannelType.public_thread
+        target.messages = target_data.messages
+        target.fetch_message = AsyncMock(side_effect=target_data.fetch_message)
+        target.send = AsyncMock(side_effect=target_data.send)
+        parent = Mock(spec=discord.TextChannel)
+        parent.id = 20
+        parent.guild = guild
+        parent.create_thread = AsyncMock(return_value=target)
+        parent.webhooks = AsyncMock(side_effect=discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"),
+            {"message": "Missing Permissions", "code": 50013},
+        ))
+        target.parent = parent
+        source_parent = Mock(spec=discord.TextChannel)
+        source_parent.id = 10
+        source_parent.guild = guild
+        source_parent.webhooks = AsyncMock(side_effect=discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"),
+            {"message": "Missing Permissions", "code": 50013},
+        ))
+        source.parent = source_parent
+        client.channels.update({20: parent, 1000: source, 2000: target})
+
+        first = make_source_message(source, message_id=101, content="Hello")
+        await translator.on_message(first)
+        await translator.on_message(make_source_message(
+            source, message_id=102, content="Again",
+            reference=SimpleNamespace(message_id=first.id, resolved=first),
+        ))
+        self.assertEqual(len(target_data.sent), 2)
+        self.assertEqual(target_data.sent[1].send_kwargs["reference"].message_id, target_data.sent[0].id)
+        parent.create_thread.assert_awaited_once()
+        self.assertEqual(parent.create_thread.await_args.kwargs["type"], discord.ChannelType.public_thread)
+        group = store.thread_group(source.id)
+        self.assertEqual(store.thread_copy(group[0], parent.id), target.id)
+        self.assertTrue(message_group_in_guild(client, store, first.id, 1))
+        del client.channels[target.id]
+        self.assertTrue(message_group_in_guild(client, store, first.id, 1))
+        client.channels[target.id] = target
+
+        first.content = "Edited"
+        await translator.on_raw_message_edit(SimpleNamespace(message_id=first.id, channel_id=source.id))
+        self.assertIn("Edited", target_data.sent[0].content)
+
+        await translator.on_message(make_source_message(target, message_id=104, content="Back"))
+        self.assertEqual(len(source_data.sent), 1)
+        self.assertIn("Back", source_data.sent[0].content)
+        parent.create_thread.assert_awaited_once()
+
+        source.type = discord.ChannelType.private_thread
+        await translator.on_message(make_source_message(source, message_id=103, content="Private"))
+        self.assertEqual(len(target_data.sent), 2)
+
+    async def test_thread_webhook_uses_thread_parameter(self) -> None:
+        translator, client, _ = self.make_translator(channels=[(10, "en"), (20, "ru")])
+        guild = SimpleNamespace(id=1, unavailable=False)
+        source = Mock(spec=discord.Thread)
+        source.id = 1000
+        source.parent_id = 10
+        source.guild = guild
+        source.type = discord.ChannelType.public_thread
+        source.name = "Discussion"
+        source.messages = {}
+        source.fetch_message = AsyncMock(side_effect=lambda message_id: source.messages[message_id])
+        source_parent = Mock(spec=discord.TextChannel)
+        source_parent.id = 10
+        source_parent.guild = guild
+        source_parent.webhooks = AsyncMock(side_effect=discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"),
+            {"message": "Missing Permissions", "code": 50013},
+        ))
+        source.parent = source_parent
+        target = Mock(spec=discord.Thread)
+        target.id = 2000
+        target.parent_id = 20
+        target.guild = guild
+        target.type = discord.ChannelType.public_thread
+        parent = Mock(spec=discord.TextChannel)
+        parent.id = 20
+        parent.guild = guild
+        parent.create_thread = AsyncMock(return_value=target)
+        sent = FakeMessage(2001, FakeChannel(2000), "translated")
+        webhook = SimpleNamespace(
+            name="Channel Translator", user=client.user, send=AsyncMock(return_value=sent),
+            fetch_message=AsyncMock(return_value=sent),
+        )
+        parent.webhooks = AsyncMock(return_value=[webhook])
+        target.parent = parent
+        client.channels.update({20: parent, 1000: source, 2000: target})
+        original = make_source_message(source, message_id=101)
+        await translator.on_message(original)
+        self.assertIs(webhook.send.await_args.kwargs["thread"], target)
+        original.content = "Edited"
+        await translator.on_raw_message_edit(SimpleNamespace(message_id=original.id, channel_id=source.id))
+        self.assertIs(webhook.fetch_message.await_args.kwargs["thread"], target)
+        self.assertIn("Edited", sent.content)
 
     async def test_ignores_bot_other_channel_and_empty_messages(self) -> None:
         translator, client, _ = self.make_translator()
@@ -1380,11 +1629,15 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
             store = MessageStore(path)
             group_id = store.create_group(1, 10)
             store.add_copy(group_id, 2, 20)
+            thread_group = store.create_thread_group(1000, 10, 1)
+            store.add_thread_copy(thread_group, 2000, 20)
             store.close()
 
             reopened = MessageStore(path)
             try:
                 group = reopened.group_for_message(2)
+                self.assertEqual(reopened.thread_group(2000), (thread_group, 1))
+                self.assertEqual(reopened.thread_copy(thread_group, 10), 1000)
             finally:
                 reopened.close()
 
@@ -1393,6 +1646,30 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
             [(copy.message_id, copy.channel_id, copy.is_origin) for copy in group[1]],
             [(1, 10, True), (2, 20, False)],
         )
+
+    async def test_existing_database_is_migrated_for_native_replies(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "old.sqlite3")
+            connection = sqlite3.connect(path)
+            connection.executescript("""
+                CREATE TABLE message_groups (id INTEGER PRIMARY KEY AUTOINCREMENT);
+                CREATE TABLE message_copies (
+                    group_id INTEGER NOT NULL REFERENCES message_groups(id) ON DELETE CASCADE,
+                    message_id INTEGER NOT NULL UNIQUE, channel_id INTEGER NOT NULL,
+                    position INTEGER NOT NULL, is_origin INTEGER NOT NULL DEFAULT 0,
+                    is_reply INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (group_id, position)
+                );
+                INSERT INTO message_groups (id) VALUES (1);
+                INSERT INTO message_copies VALUES (1, 100, 10, 0, 1, 0);
+            """)
+            connection.close()
+            store = MessageStore(path)
+            try:
+                self.assertFalse(store.group_for_message(100)[1][0].is_native_reply)
+                store.add_copy(1, 101, 20, is_reply=True, is_native_reply=True)
+                self.assertTrue(store.group_for_message(100)[1][1].is_native_reply)
+            finally:
+                store.close()
 
 
 class DirectionalTranslator:
@@ -1436,6 +1713,27 @@ class DiscordRetryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BatchTranslationTests(unittest.TestCase):
+    def test_providers_include_glossary_as_data_in_batch(self) -> None:
+        translated = '{"detected_language":"en","translations":{"de":["Aufgabe"]}}'
+        providers = (
+            (GeminiTranslator(source="en", target="de", api_key="secret", model="test-model"),
+             {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": translated}]}}]}),
+            (OpenAITranslator(source="en", target="de", api_key="secret", model="test-model"),
+             {"choices": [{"finish_reason": "stop", "message": {"content": translated}}]}),
+        )
+        glossary = (GlossaryEntry("en", "de", "quest", "Aufgabe"),)
+        for translator, response in providers:
+            with self.subTest(provider=type(translator).__name__), \
+                 patch("main.urllib.request.urlopen", return_value=io.BytesIO(json.dumps(response).encode())) as urlopen:
+                translator.translate_many(["quest"], ["de"], glossary=glossary)
+                body = json.loads(urlopen.call_args.args[0].data)
+                payload = (body["contents"][0]["parts"][0]["text"] if isinstance(translator, GeminiTranslator)
+                           else body["messages"][1]["content"])
+                self.assertEqual(json.loads(payload)["glossary"], [{
+                    "source_language": "en", "target_language": "de",
+                    "source_term": "quest", "target_term": "Aufgabe",
+                }])
+
     def test_both_providers_request_one_structured_batch(self) -> None:
         translated = json.dumps({
             "detected_language": "de", "translations": {"en": ["Hello"], "ru": ["Привет"]},
@@ -1519,10 +1817,10 @@ class GeminiTranslatorTests(unittest.TestCase):
         from urllib.error import HTTPError
 
         translator = GeminiTranslator(source="en", target="ru", api_key="secret", model="gemini-test")
-        error = HTTPError("https://example.test/secret", 429, "Too Many Requests", {}, None)
+        error = HTTPError("https://example.test/secret", 401, "Unauthorized", {}, None)
         with patch("main.urllib.request.urlopen", side_effect=error) as urlopen, \
              patch("main.time.sleep") as sleep:
-            with self.assertRaisesRegex(RuntimeError, r"HTTP 429") as caught:
+            with self.assertRaisesRegex(RuntimeError, r"HTTP 401") as caught:
                 translator.translate("Hello")
         self.assertNotIn("secret", str(caught.exception))
         self.assertEqual(urlopen.call_count, 1)
@@ -1626,10 +1924,10 @@ class GeminiTranslatorTests(unittest.TestCase):
         translator = GeminiTranslator(
             source="en", target="de", api_key="secret", model="primary", fallback_model="backup",
         )
-        error = HTTPError("https://example.test/secret", 429, "Rate limited", {}, None)
+        error = HTTPError("https://example.test/secret", 401, "Unauthorized", {}, None)
         with patch("main.urllib.request.urlopen", side_effect=error) as urlopen, \
              patch("main.time.sleep") as sleep:
-            with self.assertRaisesRegex(RuntimeError, r"HTTP 429"):
+            with self.assertRaisesRegex(RuntimeError, r"HTTP 401"):
                 translator.translate("Hello")
         self.assertEqual(urlopen.call_count, 1)
         sleep.assert_not_called()
@@ -1640,6 +1938,65 @@ class GeminiTranslatorTests(unittest.TestCase):
                 GeminiTranslator(
                     source="en", target="de", api_key="secret", model="primary", fallback_model=model,
                 )
+
+    def test_retries_rate_limit_using_retry_after(self) -> None:
+        from urllib.error import HTTPError
+
+        body = b'{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Hallo"}]}}]}'
+        translator = GeminiTranslator(source="en", target="de", api_key="secret", model="primary")
+        error = HTTPError("https://example.test", 429, "Rate limited", {"Retry-After": "9"}, None)
+        with patch("main.urllib.request.urlopen", side_effect=[error, io.BytesIO(body)]) as urlopen, \
+             patch("main.time.sleep") as sleep, patch("main.random.uniform", return_value=0):
+            self.assertEqual(translator.translate("Hello"), "Hallo")
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once_with(9)
+
+    def test_long_retry_after_fails_without_retrying_early(self) -> None:
+        from urllib.error import HTTPError
+
+        translator = GeminiTranslator(source="en", target="de", api_key="secret", model="primary")
+        error = HTTPError("https://example.test", 429, "Rate limited", {"Retry-After": "60"}, None)
+        with patch("main.urllib.request.urlopen", side_effect=error) as urlopen, \
+             patch("main.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 429"):
+                translator.translate("Hello")
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_mixed_errors_do_not_trigger_503_fallback(self) -> None:
+        from urllib.error import HTTPError, URLError
+
+        translator = GeminiTranslator(
+            source="en", target="de", api_key="secret", model="primary", fallback_model="backup",
+        )
+        errors = [
+            URLError("offline"),
+            HTTPError("https://example.test", 503, "Unavailable", {}, None),
+            HTTPError("https://example.test", 503, "Unavailable", {}, None),
+        ]
+        with patch("main.urllib.request.urlopen", side_effect=errors) as urlopen, patch("main.time.sleep"):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                translator.translate("Hello")
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertTrue(all("/primary:generateContent" in call.args[0].full_url
+                            for call in urlopen.call_args_list))
+
+    def test_fallback_does_not_ignore_long_retry_after(self) -> None:
+        from urllib.error import HTTPError
+
+        translator = GeminiTranslator(
+            source="en", target="de", api_key="secret", model="primary", fallback_model="backup",
+        )
+        errors = [
+            HTTPError("https://example.test", 503, "Unavailable", {}, None),
+            HTTPError("https://example.test", 503, "Unavailable", {}, None),
+            HTTPError("https://example.test", 503, "Unavailable", {"Retry-After": "60"}, None),
+        ]
+        with patch("main.urllib.request.urlopen", side_effect=errors) as urlopen, patch("main.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                translator.translate("Hello")
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
 
     def test_preserves_spaces_around_urls(self) -> None:
         import io
@@ -1715,13 +2072,44 @@ class OpenAITranslatorTests(unittest.TestCase):
             (b'not-json', "billing, quota, and rate limits"),
         )
         for body, expected in cases:
-            error = HTTPError("https://example.test/secret", 429, "Error", {}, io.BytesIO(body))
-            with self.subTest(body=body), patch("main.urllib.request.urlopen", side_effect=error):
+            errors = []
+            def reject(*args: object, **kwargs: object) -> None:
+                error = HTTPError("https://example.test/secret", 429, "Error", {}, io.BytesIO(body))
+                errors.append(error)
+                raise error
+            with self.subTest(body=body), patch("main.urllib.request.urlopen", side_effect=reject), \
+                 patch("main.time.sleep"):
                 with self.assertRaises(RuntimeError) as caught:
                     translator.translate("Hello")
                 self.assertIn(expected, str(caught.exception))
                 self.assertNotIn("secret", str(caught.exception))
-                self.assertTrue(error.closed)
+                self.assertTrue(all(error.closed for error in errors))
+
+    def test_retries_temporary_failures_but_not_quota_errors(self) -> None:
+        from urllib.error import HTTPError, URLError
+
+        translator = OpenAITranslator(source="en", target="de", api_key="secret", model="gpt-test")
+        body = b'{"choices":[{"finish_reason":"stop","message":{"content":"Hallo"}}]}'
+        rate_limit = HTTPError(
+            "https://example.test", 429, "Rate limited", {"Retry-After": "8"},
+            io.BytesIO(b'{"error":{"type":"rate_limit_error"}}'),
+        )
+        with patch("main.urllib.request.urlopen", side_effect=[URLError("offline"), rate_limit, io.BytesIO(body)]) as urlopen, \
+             patch("main.time.sleep") as sleep, patch("main.random.uniform", return_value=0):
+            self.assertEqual(translator.translate("Hello"), "Hallo")
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 8])
+
+        quota = HTTPError(
+            "https://example.test", 429, "Quota", {},
+            io.BytesIO(b'{"error":{"type":"insufficient_quota"}}'),
+        )
+        with patch("main.urllib.request.urlopen", side_effect=quota) as urlopen, \
+             patch("main.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "quota or spending limit"):
+                translator.translate("Hello")
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
 
 
 class TranslatorConfigurationTests(unittest.TestCase):
@@ -1750,7 +2138,358 @@ class TranslatorConfigurationTests(unittest.TestCase):
                     configured_translator_factory()(source="en", target="de")
 
 
+class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_command_sync_upserts_without_deleting_other_commands(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        client = discord.Client(intents=discord.Intents.default(), application_id=123)
+        tree = register_discord_commands(client, SimpleNamespace(store=store, glossaries={}))
+        with patch.object(client.http, "upsert_global_command", new_callable=AsyncMock) as upsert, \
+             patch.object(client.http, "bulk_upsert_global_commands", new_callable=AsyncMock) as bulk:
+            await sync_discord_commands(client, tree)
+        self.assertEqual(upsert.await_count, 3)
+        self.assertEqual({call.args[1]["name"] for call in upsert.await_args_list},
+                         {"translation-language", "Translate privately", "Translate from here"})
+        bulk.assert_not_awaited()
+
+    async def test_preference_and_private_translation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            path = os.path.join(directory, "state.sqlite3")
+            store = MessageStore(path)
+            stack.callback(store.close)
+            client = discord.Client(intents=discord.Intents.none())
+            translator = SimpleNamespace(
+                store=store, glossaries={},
+                translate_message=AsyncMock(side_effect=lambda content, source, targets, **kwargs: (
+                    TranslatedMessage("en", {targets[0]: "Hallo"})
+                )),
+            )
+            tree = register_discord_commands(client, translator)
+            language = tree.get_command("translation-language")
+            translate = tree.get_command("Translate privately", type=discord.AppCommandType.message)
+            self.assertIsNotNone(language)
+            self.assertIsNotNone(translate)
+            interaction = SimpleNamespace(
+                user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.french,
+                response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+            message = SimpleNamespace(id=5, guild=SimpleNamespace(id=1), content="Hello")
+
+            await translate.callback(interaction, message)
+            translator.translate_message.assert_awaited_once_with("Hello", "fr", ["fr"], glossary=())
+            translator.translate_message.reset_mock()
+
+            await language.callback(interaction, "German")
+            self.assertEqual(store.user_language(42), "de")
+            second = MessageStore(path)
+            try:
+                self.assertEqual(second.user_language(42), "de")
+            finally:
+                second.close()
+            await translate.callback(interaction, message)
+            translator.translate_message.assert_awaited_once_with("Hello", "de", ["de"], glossary=())
+            self.assertTrue(interaction.response.defer.await_args.kwargs["ephemeral"])
+            self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+            self.assertIn("Hallo", interaction.followup.send.await_args.args[0])
+
+            await language.callback(interaction, "not-a-language")
+            self.assertEqual(store.user_language(42), "de")
+            await language.callback(interaction, "clear")
+            self.assertIsNone(store.user_language(42))
+            translator.translate_message.reset_mock()
+            await translate.callback(interaction, message)
+            translator.translate_message.assert_awaited_once_with("Hello", "fr", ["fr"], glossary=())
+
+    async def test_private_translation_rejects_other_servers_and_reports_failure(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        store.set_user_language(42, "de")
+        client = discord.Client(intents=discord.Intents.none())
+        translator = SimpleNamespace(store=store, glossaries={}, translate_message=AsyncMock(side_effect=RuntimeError("failed")))
+        tree = register_discord_commands(client, translator)
+        command = tree.get_command("Translate privately", type=discord.AppCommandType.message)
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.american_english,
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        message = SimpleNamespace(id=5, guild=SimpleNamespace(id=2), content="Hello")
+        await command.callback(interaction, message)
+        translator.translate_message.assert_not_awaited()
+        message.guild.id = 1
+        with self.assertLogs("discord_translator", level="ERROR"):
+            await command.callback(interaction, message)
+        self.assertIn("failed", interaction.followup.send.await_args.args[0])
+        self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+
+    async def test_translate_from_here_is_private_ordered_and_capped(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        store.set_user_language(42, "de")
+        translator = SimpleNamespace(
+            store=store, glossaries={}, active_handlers=set(),
+            translate_message=AsyncMock(side_effect=lambda content, source, targets, **kwargs: (
+                TranslatedMessage("en", {targets[0]: f"translated {content}"})
+            )),
+        )
+        client = discord.Client(intents=discord.Intents.default())
+        command = register_discord_commands(client, translator).get_command(
+            "Translate from here", type=discord.AppCommandType.message,
+        )
+        history_calls = []
+        channel = SimpleNamespace(id=10)
+
+        def make_message(index):
+            return SimpleNamespace(
+                id=100 + index, guild=SimpleNamespace(id=1), channel=channel,
+                content=f"text {index}", author=SimpleNamespace(display_name=f"User {index}"),
+                jump_url=f"https://discord.com/channels/1/10/{100 + index}",
+            )
+
+        async def history(**kwargs):
+            history_calls.append(kwargs)
+            for index in range(1, 11):
+                yield make_message(index)
+
+        channel.history = history
+        interaction = SimpleNamespace(
+            id=999, user=SimpleNamespace(id=42), guild_id=1, channel_id=10,
+            permissions=discord.Permissions(view_channel=True, read_message_history=True),
+            app_permissions=discord.Permissions(view_channel=True, read_message_history=True),
+            locale=discord.Locale.french, expires_at=discord.utils.utcnow() + timedelta(minutes=15),
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        await command.callback(interaction, make_message(0))
+
+        self.assertEqual(history_calls[0]["after"].id, 100)
+        self.assertEqual(history_calls[0]["before"].id, 999)
+        self.assertEqual(history_calls[0]["limit"], 10)
+        self.assertTrue(history_calls[0]["oldest_first"])
+        self.assertEqual(translator.translate_message.await_count, 10)
+        self.assertEqual(
+            [call.args[0] for call in translator.translate_message.await_args_list],
+            [f"text {index}" for index in range(10)],
+        )
+        self.assertTrue(all(call.args[1] == "de" for call in translator.translate_message.await_args_list))
+        responses = interaction.followup.send.await_args_list
+        self.assertIn("only the first 10", responses[0].args[0])
+        self.assertEqual(len(responses), 11)
+        self.assertTrue(all(call.kwargs["ephemeral"] for call in responses))
+        self.assertIn("translated text 0", responses[1].args[0])
+        self.assertIn("translated text 9", responses[-1].args[0])
+
+    async def test_translate_from_here_checks_requester_history_permission(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        translator = SimpleNamespace(store=store, glossaries={}, translate_message=AsyncMock())
+        client = discord.Client(intents=discord.Intents.default())
+        command = register_discord_commands(client, translator).get_command(
+            "Translate from here", type=discord.AppCommandType.message,
+        )
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42), guild_id=1, channel_id=10,
+            permissions=discord.Permissions(view_channel=True),
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+        )
+        message = SimpleNamespace(guild=SimpleNamespace(id=1), channel=SimpleNamespace(id=10))
+        await command.callback(interaction, message)
+        self.assertIn("read its message history", interaction.response.send_message.await_args.args[0])
+        interaction.response.defer.assert_not_awaited()
+        translator.translate_message.assert_not_awaited()
+
+        interaction.permissions = discord.Permissions(view_channel=True, read_message_history=True)
+        interaction.app_permissions = discord.Permissions(view_channel=True)
+        await command.callback(interaction, message)
+        self.assertIn("The bot needs permission", interaction.response.send_message.await_args.args[0])
+        interaction.response.defer.assert_not_awaited()
+
+        interaction.app_permissions = discord.Permissions(view_channel=True, read_message_history=True)
+        message.channel.id = 20
+        await command.callback(interaction, message)
+        self.assertIn("not from this channel", interaction.response.send_message.await_args.args[0])
+        translator.translate_message.assert_not_awaited()
+
+    async def test_translate_from_here_reports_expired_response(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        translator = SimpleNamespace(store=store, glossaries={}, active_handlers=set(), translate_message=AsyncMock())
+        client = discord.Client(intents=discord.Intents.default())
+        command = register_discord_commands(client, translator).get_command(
+            "Translate from here", type=discord.AppCommandType.message,
+        )
+        async def history(**kwargs):
+            for item in ():
+                yield item
+        channel = SimpleNamespace(id=10, history=history)
+        message = SimpleNamespace(
+            id=100, guild=SimpleNamespace(id=1), channel=channel, content="Hello",
+            author=SimpleNamespace(display_name="User"), jump_url="https://discord.com/channels/1/10/100",
+        )
+        interaction = SimpleNamespace(
+            id=999, user=SimpleNamespace(id=42), guild_id=1, channel_id=10,
+            permissions=discord.Permissions(view_channel=True, read_message_history=True),
+            app_permissions=discord.Permissions(view_channel=True, read_message_history=True),
+            locale=discord.Locale.taiwan_chinese, expires_at=discord.utils.utcnow() + timedelta(seconds=9),
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        await command.callback(interaction, message)
+        self.assertIn("ZH", interaction.followup.send.await_args_list[0].args[0])
+        self.assertIn("about to expire", interaction.followup.send.await_args_list[-1].args[0])
+        translator.translate_message.assert_not_awaited()
+
+    async def test_translate_from_here_reports_errors_and_continues(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        translator = SimpleNamespace(
+            store=store, glossaries={}, active_handlers=set(),
+            translate_message=AsyncMock(side_effect=[
+                RuntimeError("provider failed"), TranslatedMessage("en", {"zh": "translation"}),
+            ]),
+        )
+        client = discord.Client(intents=discord.Intents.default())
+        command = register_discord_commands(client, translator).get_command(
+            "Translate from here", type=discord.AppCommandType.message,
+        )
+        channel = SimpleNamespace(id=10)
+        def make_message(index, content):
+            return SimpleNamespace(
+                id=100 + index, guild=SimpleNamespace(id=1), channel=channel, content=content,
+                author=SimpleNamespace(display_name="User"),
+                jump_url=f"https://discord.com/channels/1/10/{100 + index}",
+            )
+        async def history(**kwargs):
+            yield make_message(1, "")
+            yield make_message(2, "Third")
+        channel.history = history
+        interaction = SimpleNamespace(
+            id=999, user=SimpleNamespace(id=42), guild_id=1, channel_id=10,
+            permissions=discord.Permissions(view_channel=True, read_message_history=True),
+            app_permissions=discord.Permissions(view_channel=True, read_message_history=True),
+            locale=discord.Locale.taiwan_chinese, expires_at=discord.utils.utcnow() + timedelta(minutes=15),
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        with self.assertLogs("discord_translator", level="ERROR"):
+            await command.callback(interaction, make_message(0, "First"))
+        output = [call.args[0] for call in interaction.followup.send.await_args_list]
+        self.assertIn("ZH", output[0])
+        self.assertIn("Translation failed", output[1])
+        self.assertIn("No text to translate", output[2])
+        self.assertIn("translation", output[3])
+        self.assertEqual(translator.translate_message.await_count, 2)
+
+    async def test_translate_from_here_reports_history_failure(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        translator = SimpleNamespace(store=store, glossaries={}, translate_message=AsyncMock())
+        client = discord.Client(intents=discord.Intents.default())
+        command = register_discord_commands(client, translator).get_command(
+            "Translate from here", type=discord.AppCommandType.message,
+        )
+        async def history(**kwargs):
+            for item in ():
+                yield item
+            raise discord.Forbidden(
+                SimpleNamespace(status=403, reason="Forbidden"),
+                {"message": "Missing Permissions", "code": 50013},
+            )
+        message = SimpleNamespace(
+            id=100, guild=SimpleNamespace(id=1), channel=SimpleNamespace(id=10, history=history),
+        )
+        interaction = SimpleNamespace(
+            id=999, user=SimpleNamespace(id=42), guild_id=1, channel_id=10,
+            permissions=discord.Permissions(view_channel=True, read_message_history=True),
+            app_permissions=discord.Permissions(view_channel=True, read_message_history=True),
+            locale=discord.Locale.german,
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        with self.assertLogs("discord_translator", level="ERROR"):
+            await command.callback(interaction, message)
+        self.assertIn("Could not read", interaction.followup.send.await_args.args[0])
+        self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+        translator.translate_message.assert_not_awaited()
+
+    async def test_timed_out_translation_remains_tracked_until_finished(self) -> None:
+        event = asyncio.Event()
+        async def slow(*args, **kwargs):
+            await event.wait()
+            return TranslatedMessage("en", {"de": "Hallo"})
+
+        translator = SimpleNamespace(
+            glossaries={}, active_handlers=set(), translate_message=AsyncMock(side_effect=slow),
+        )
+        interaction = SimpleNamespace(
+            guild_id=1, expires_at=discord.utils.utcnow() + timedelta(seconds=10.05),
+        )
+        with self.assertRaises(asyncio.TimeoutError):
+            await translate_before_interaction_expires(interaction, translator, "Hello", "de")
+        self.assertEqual(len(translator.active_handlers), 1)
+        event.set()
+        await asyncio.gather(*translator.active_handlers)
+        await asyncio.sleep(0)
+        self.assertFalse(translator.active_handlers)
+
+
 class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        patcher = patch("main.register_discord_commands", return_value=SimpleNamespace(sync=AsyncMock()))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        sync_patcher = patch("main.sync_discord_commands", new_callable=AsyncMock)
+        sync_patcher.start()
+        self.addCleanup(sync_patcher.stop)
+
+    async def test_paused_channels_do_not_send_or_receive_after_reload(self) -> None:
+        from web.config_ui import save_configuration
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            client = FakeClient()
+            store = MessageStore(":memory:")
+            events = {}
+
+            def save(paused):
+                save_configuration(path, {"servers": {"1": [{"name": "chat", "channels": [
+                    {"id": "10", "language": "en"},
+                    {"id": "20", "language": "de", "paused": paused},
+                    {"id": "30", "language": "fr"},
+                ]}]}})
+
+            def register(func):
+                events[func.__name__] = func
+                return func
+
+            async def start(_token):
+                await events["on_ready"]()
+                await events["on_message"](make_source_message(client.channels[10], message_id=101))
+                self.assertEqual(len(client.channels[20].sent), 1)
+                save(True)
+                await events["on_guild_channel_create"](client.channels[20])
+                await events["on_message"](make_source_message(client.channels[10], message_id=102))
+                await events["on_message"](make_source_message(client.channels[20], message_id=103))
+                self.assertEqual(len(client.channels[20].sent), 1)
+                self.assertEqual(len(client.channels[30].sent), 2)
+                save(False)
+                await events["on_guild_channel_create"](client.channels[20])
+                await events["on_message"](make_source_message(client.channels[10], message_id=104))
+                self.assertEqual(len(client.channels[20].sent), 2)
+
+            startup_client = SimpleNamespace(
+                event=register, start=start, user=client.user,
+                get_channel=client.get_channel, fetch_channel=client.fetch_channel,
+            )
+            save(False)
+            with patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token"}, clear=True), \
+                 patch("main.load_dotenv"), patch("main.CHANNEL_SETTINGS_PATH", path), \
+                 patch("main.configured_translator_factory", return_value=DirectionalTranslator), \
+                 patch("main.discord.Client", return_value=startup_client), \
+                 patch("main.MessageStore", return_value=store):
+                await run_bot()
+
     async def test_single_channels_reload_and_verify_guilds(self) -> None:
         from web.config_ui import save_configuration
 
