@@ -20,7 +20,7 @@ import discord
 import pycountry
 from dotenv import dotenv_values
 
-from main import channel_groups_from_ui
+from main import channel_groups_from_data, channel_groups_from_ui
 
 
 WEB_ROOT = Path(__file__).resolve().parent
@@ -30,6 +30,7 @@ HTML_PATH = WEB_ROOT / "config_ui.html"
 LOGO_PATH = WEB_ROOT / "Translate.jpg"
 MAX_BODY = 64 * 1024
 ADMIN_WEB_USERS_FILENAME = "admin_web_users.json"
+SERVER_ACCESS_FILENAME = "admin_web_server_users.json"
 OAUTH_STATE_TTL_SECONDS = 600
 ADMIN_SESSION_TTL_SECONDS = 8 * 60 * 60
 MAX_PENDING_OAUTH_STATES = 256
@@ -113,6 +114,53 @@ def save_admin_web_users(path: Path, users: dict[str, str]) -> None:
                 ensure_ascii=False,
                 indent=2,
             )
+            file.write("\n")
+        os.replace(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def valid_server_id(value: object) -> bool:
+    return (
+        isinstance(value, str) and value.isascii() and value.isdecimal()
+        and len(value) <= 20 and int(value) > 0 and str(int(value)) == value
+    )
+
+
+def read_server_access(path: Path, owner_id: str) -> dict[str, dict[str, str]]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError("Die gespeicherten Server-Zugriffe sind ungültig.") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("servers"), dict):
+        raise ValueError("Die gespeicherten Server-Zugriffe sind ungültig.")
+    result = {}
+    for server_id, users in data["servers"].items():
+        if not valid_server_id(server_id):
+            raise ValueError("Die gespeicherten Server-Zugriffe sind ungültig.")
+        result[server_id] = normalize_admin_web_users(users, owner_id)
+    return result
+
+
+def save_server_access(path: Path, access: dict[str, dict[str, str]]) -> None:
+    data = {"servers": {
+        server_id: [{"id": user_id, "name": name} for user_id, name in sorted(
+            users.items(), key=lambda entry: int(entry[0])
+        )]
+        for server_id, users in access.items()
+    }}
+    atomic_write_json(path, data, ".translator-server-users-")
+
+
+def atomic_write_json(path: Path, data: object, prefix: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=prefix, dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
             file.write("\n")
         os.replace(temp_name, path)
     finally:
@@ -223,9 +271,31 @@ def public_settings(settings: dict[str, str], channels_path: Path) -> dict:
             raise ValueError("Die gespeicherte Channel-Konfiguration ist ungültig.") from exc
         if not isinstance(data, dict):
             raise ValueError("Die gespeicherte Channel-Konfiguration ist ungültig.")
-        channel_groups_from_ui(data.get("groups"))
+        channel_groups_from_data(data)
         groups = data["groups"]
     return {"groups": groups}
+
+
+def configuration_data(settings: dict[str, str], channels_path: Path) -> dict:
+    if channels_path.exists():
+        try:
+            data = json.loads(channels_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError("Die gespeicherte Channel-Konfiguration ist ungültig.") from exc
+        channel_groups_from_data(data)
+        return data
+    groups = public_settings({**settings, **os.environ}, channels_path)["groups"]
+    if not any(channel["id"].strip() or channel["language"].strip()
+               for group in groups for channel in group["channels"]):
+        groups = []
+    if groups:
+        channel_groups_from_ui(groups)
+    return {"groups": groups, "servers": {}}
+
+
+def save_configuration(channels_path: Path, data: dict) -> None:
+    channel_groups_from_data(data)
+    atomic_write_json(channels_path, data, ".translator-channels-")
 
 
 def save_settings(channels_path: Path, data: object) -> None:
@@ -347,7 +417,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 return False
             allowed = (
                 hmac.compare_digest(user_id, self.server.owner_id)
-                or user_id in self.server.access_users
+                or any(user_id in users for users in self.server.server_access.values())
             )
             if not allowed:
                 del self.server.sessions[session_id]
@@ -361,6 +431,37 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 session is not None
                 and hmac.compare_digest(session[0], self.server.owner_id)
             )
+
+    def session_user_id(self) -> str:
+        with self.server.auth_lock:
+            session = self.server.sessions.get(self.cookie(ADMIN_SESSION_COOKIE))
+            return session[0] if session else ""
+
+    def server_session_valid_locked(self, server_id: str) -> bool:
+        session = self.server.sessions.get(self.cookie(ADMIN_SESSION_COOKIE))
+        return bool(
+            session and session[1] > time.monotonic()
+            and (
+                hmac.compare_digest(session[0], self.server.owner_id)
+                or session[0] in self.server.server_access.get(server_id, {})
+            )
+        )
+
+    def selected_server(self) -> dict | None:
+        server_id = self.headers.get("X-Guild-ID", "")
+        user_id = self.session_user_id()
+        with self.server.auth_lock:
+            allowed = (
+                hmac.compare_digest(user_id, self.server.owner_id)
+                or user_id in self.server.server_access.get(server_id, {})
+            )
+        if not valid_server_id(server_id) or not allowed:
+            self.send_json(403, {"error": "Kein Zugriff auf diesen Discord-Server."})
+            return None
+        server = next((item for item in self.server.discover_servers() if item["id"] == server_id), None)
+        if server is None:
+            self.send_json(403, {"error": "Dieser Discord-Server ist nicht verfügbar."})
+        return server
 
     def security_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
@@ -536,7 +637,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
         with self.server.auth_lock:
             allowed = (
                 hmac.compare_digest(user_id, self.server.owner_id)
-                or user_id in self.server.access_users
+                or any(user_id in users for users in self.server.server_access.values())
             )
         if not allowed:
             self.send_html_with_cookie(
@@ -605,35 +706,58 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 self.send_json(500, {"error": "Website konnte nicht geladen werden."})
         elif parsed.path == "/logged-out":
             self.send_page(200, "You have been signed out.")
-        elif parsed.path in ("/api/settings", "/api/languages", "/api/access-users"):
+        elif parsed.path in ("/api/settings", "/api/languages", "/api/access-users", "/api/servers"):
             if not self.authorized():
                 self.send_json(401, {"error": "Bitte erneut mit Discord anmelden."})
                 return
-            if parsed.path == "/api/access-users":
-                if not self.is_owner_session():
-                    self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
+            try:
+                if parsed.path == "/api/languages":
+                    self.send_json(200, {"languages": available_languages()})
                     return
-                with self.server.auth_lock:
-                    users = [
-                        {"id": user_id, "name": name}
-                        for user_id, name in sorted(
-                            self.server.access_users.items(),
-                            key=lambda entry: int(entry[0]),
-                        )
-                    ]
-                self.send_json(200, {"users": users})
-            elif parsed.path == "/api/settings":
-                try:
+                if parsed.path == "/api/servers":
+                    user_id = self.session_user_id()
+                    servers = self.server.discover_servers()
+                    with self.server.auth_lock:
+                        allowed = {
+                            server_id for server_id, users in self.server.server_access.items()
+                            if user_id in users
+                        }
+                    self.send_json(200, {"servers": [
+                        {"id": server["id"], "name": server["name"]}
+                        for server in servers
+                        if self.is_owner_session() or server["id"] in allowed
+                    ]})
+                    return
+                server = self.selected_server()
+                if server is None:
+                    return
+                server_id = server["id"]
+                if parsed.path == "/api/access-users":
+                    if not self.is_owner_session():
+                        self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
+                        return
+                    with self.server.auth_lock:
+                        users = [
+                            {"id": user_id, "name": name}
+                            for user_id, name in sorted(
+                                self.server.server_access.get(server_id, {}).items(),
+                                key=lambda entry: int(entry[0]),
+                            )
+                        ]
+                    self.send_json(200, {"users": users})
+                else:
                     with self.server.settings_lock:
-                        settings = public_settings(
+                        data = configuration_data(
                             read_settings(self.server.env_path), self.server.channels_path,
                         )
-                except (ValueError, OSError) as exc:
-                    self.send_json(500, {"error": str(exc)})
-                    return
-                self.send_json(200, settings)
-            else:
-                self.send_json(200, {"languages": available_languages()})
+                    self.send_json(200, {
+                        "groups": data.get("servers", {}).get(server_id, []),
+                        "legacy_groups": data["groups"] if self.is_owner_session() else [],
+                    })
+            except (ValueError, OSError) as exc:
+                self.send_json(500, {"error": str(exc)})
+            except RuntimeError as exc:
+                self.send_json(502, {"error": str(exc)})
         else:
             self.send_json(404, {"error": "Nicht gefunden."})
 
@@ -641,7 +765,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
         if not self.expected_host() or self.headers.get("Origin") != self.server.public_origin:
             self.send_json(403, {"error": "Zugriff verweigert."})
             return
-        if self.path not in ("/api/settings", "/api/channels", "/logout"):
+        if self.path not in ("/api/settings", "/api/channels", "/api/legacy", "/logout"):
             self.send_json(404, {"error": "Nicht gefunden."})
             return
         if not self.authorized():
@@ -664,16 +788,62 @@ class ConfigHandler(BaseHTTPRequestHandler):
             if not 0 < length <= MAX_BODY:
                 raise ValueError("Ungültige Anfragelänge.")
             data = json.loads(self.rfile.read(length))
-            if self.path == "/api/channels":
-                with self.server.settings_lock:
-                    settings = read_settings(self.server.env_path)
-                token = os.environ.get("DISCORD_BOT_TOKEN", settings.get("DISCORD_BOT_TOKEN", "")).strip()
-                if not token:
-                    raise ValueError("Bitte DISCORD_BOT_TOKEN in der .env setzen.")
-                self.send_json(200, {"servers": asyncio.run(discover_channels(token))})
+            server = self.selected_server()
+            if server is None:
                 return
+            server_id = server["id"]
+            if self.path == "/api/channels":
+                if not isinstance(data, dict) or not isinstance(data.get("refresh", False), bool):
+                    raise ValueError("Ungültige Anfrage.")
+                current = next(
+                    (item for item in self.server.discover_servers(refresh=data.get("refresh", False))
+                     if item["id"] == server_id),
+                    None,
+                )
+                if current is None:
+                    self.send_json(403, {"error": "Dieser Discord-Server ist nicht verfügbar."})
+                    return
+                self.send_json(200, {"servers": [current]})
+                return
+            if not isinstance(data, dict):
+                raise ValueError("Ungültige Einstellungen.")
+            if self.path == "/api/legacy" and not self.is_owner_session():
+                self.send_json(403, {"error": "Nur der Hauptadmin darf alte Gruppen verwalten."})
+                return
+            visible = {int(channel["id"]) for channel in server["channels"]}
             with self.server.settings_lock:
-                save_settings(self.server.channels_path, data)
+                with self.server.auth_lock:
+                    if not self.server_session_valid_locked(server_id):
+                        self.send_json(403, {"error": "Kein Zugriff auf diesen Discord-Server."})
+                        return
+                    saved = configuration_data(
+                        read_settings(self.server.env_path), self.server.channels_path,
+                    )
+                    server_groups = saved.setdefault("servers", {}).setdefault(server_id, [])
+                    if self.path == "/api/legacy":
+                        name, action = data.get("name"), data.get("action")
+                        if not isinstance(name, str) or action not in ("import", "delete"):
+                            raise ValueError("Ungültige Aktion für die alte Gruppe.")
+                        legacy = next((group for group in saved["groups"] if group["name"] == name), None)
+                        if legacy is None:
+                            raise ValueError("Die alte Gruppe wurde nicht gefunden.")
+                        if action == "import":
+                            parsed = channel_groups_from_ui([legacy])
+                            if any(channel_id not in visible for channels in parsed.values()
+                                   for channel_id, _ in channels):
+                                raise ValueError("Alle Channels müssen auf diesem Server sichtbar sein.")
+                            server_groups.append(legacy)
+                        saved["groups"].remove(legacy)
+                    else:
+                        groups = data.get("groups")
+                        if not isinstance(groups, list):
+                            raise ValueError("Ungültige Channel-Gruppen.")
+                        parsed = channel_groups_from_ui(groups) if groups else {}
+                        if any(channel_id not in visible for channels in parsed.values()
+                               for channel_id, _ in channels):
+                            raise ValueError("Alle Channels müssen auf diesem Server sichtbar sein.")
+                        saved["servers"][server_id] = groups
+                    save_configuration(self.server.channels_path, saved)
         except (ValueError, UnicodeDecodeError) as exc:
             self.send_json(400, {"error": str(exc)})
             return
@@ -703,6 +873,10 @@ class ConfigHandler(BaseHTTPRequestHandler):
             self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
             return
         try:
+            server = self.selected_server()
+            if server is None:
+                return
+            server_id = server["id"]
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= MAX_BODY:
                 raise ValueError("Ungültige Anfragelänge.")
@@ -711,15 +885,20 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 raise ValueError("Die Nutzerliste muss gültige Discord-Benutzer-IDs enthalten.")
             users = normalize_admin_web_users(data.get("users"), self.server.owner_id)
             with self.server.auth_lock:
-                save_admin_web_users(self.server.access_users_path, users)
-                self.server.access_users = users
+                if not self.server_session_valid_locked(server_id):
+                    self.send_json(403, {"error": "Kein Zugriff auf diesen Discord-Server."})
+                    return
+                access = dict(self.server.server_access)
+                access[server_id] = users
+                save_server_access(self.server.server_access_path, access)
+                self.server.server_access = access
                 self.server.sessions = {
                     session_id: session
                     for session_id, session in self.server.sessions.items()
                     if session[1] > time.monotonic()
                     and (
                         hmac.compare_digest(session[0], self.server.owner_id)
-                        or session[0] in users
+                        or any(session[0] in allowed for allowed in access.values())
                     )
                 }
         except (ValueError, UnicodeDecodeError) as exc:
@@ -728,6 +907,9 @@ class ConfigHandler(BaseHTTPRequestHandler):
         except OSError:
             logging.exception("Could not save the website access list.")
             self.send_json(500, {"error": "Website-Zugriffe konnten nicht gespeichert werden."})
+            return
+        except RuntimeError as exc:
+            self.send_json(502, {"error": str(exc)})
             return
         self.send_json(
             200,
@@ -768,8 +950,8 @@ class ConfigServer(ThreadingHTTPServer):
         if not owner_id.isdecimal() or int(owner_id) <= 0:
             raise ValueError("ADMIN_WEB_OWNER_ID must be a positive Discord user ID.")
         owner_id = str(int(owner_id))
-        access_users_path = env_path.with_name(ADMIN_WEB_USERS_FILENAME)
-        access_users = read_admin_web_users(access_users_path, owner_id)
+        server_access_path = env_path.with_name(SERVER_ACCESS_FILENAME)
+        server_access = read_server_access(server_access_path, owner_id)
 
         redirect_uri = oauth_values["DISCORD_OAUTH_REDIRECT_URI"]
         parsed_redirect = urlsplit(redirect_uri)
@@ -822,7 +1004,7 @@ class ConfigServer(ThreadingHTTPServer):
         super().__init__((host or configured_host, bind_port), ConfigHandler)
         self.env_path = env_path
         self.channels_path = env_path.with_name("settings.json")
-        self.access_users_path = access_users_path
+        self.server_access_path = server_access_path
         self.oauth_client_id = client_id
         self.oauth_client_secret = oauth_values["DISCORD_OAUTH_CLIENT_SECRET"]
         self.redirect_uri = redirect_uri
@@ -832,9 +1014,26 @@ class ConfigServer(ThreadingHTTPServer):
         self.cookie_secure = parsed_redirect.scheme == "https"
         self.settings_lock = threading.Lock()
         self.auth_lock = threading.Lock()
-        self.access_users = access_users
+        self.server_access = server_access
+        self.catalog_lock = threading.Lock()
+        self.server_catalog: list[dict] = []
+        self.catalog_expires_at = 0.0
         self.oauth_states: dict[str, float] = {}
         self.sessions: dict[str, tuple[str, float]] = {}
+
+    def discover_servers(self, *, refresh: bool = False) -> list[dict]:
+        with self.catalog_lock:
+            if not refresh and self.catalog_expires_at > time.monotonic():
+                return self.server_catalog
+            with self.settings_lock:
+                settings = read_settings(self.env_path)
+            token = os.environ.get("DISCORD_BOT_TOKEN", settings.get("DISCORD_BOT_TOKEN", "")).strip()
+            if not token:
+                raise ValueError("Bitte DISCORD_BOT_TOKEN in der .env setzen.")
+            servers = asyncio.run(discover_channels(token))
+            self.server_catalog = servers
+            self.catalog_expires_at = time.monotonic() + 60
+            return servers
 
 
 def main() -> None:

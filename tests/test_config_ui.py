@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from http.cookies import SimpleCookie
@@ -16,8 +17,8 @@ from unittest.mock import AsyncMock, patch
 from web.config_ui import (
     ADMIN_SESSION_COOKIE, DISCORD_OAUTH_SETTINGS, ENV_PATH, HTML_PATH, LOGO_PATH,
     OAUTH_STATE_COOKIE, ConfigServer, available_languages,
-    discover_channels, discord_oauth_user, effective_web_settings, public_settings,
-    read_settings, save_admin_web_users, save_settings,
+    configuration_data, discover_channels, discord_oauth_user, effective_web_settings, public_settings,
+    read_settings, save_admin_web_users, save_server_access, save_settings,
 )
 from main import build_group_translation_routes, load_channel_groups, run_application
 
@@ -154,6 +155,17 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(public_settings(settings, path)["groups"][0]["channels"][0]["id"], "10")
             with patch.dict(os.environ, settings, clear=True):
                 self.assertEqual(load_channel_groups(path), {"default": [(10, "en"), (20, "de")]})
+
+    def test_legacy_process_environment_is_preserved_for_migration(self) -> None:
+        settings = {"CHANNEL_A_ID": "10", "CHANNEL_A_LANGUAGE": "en",
+                    "CHANNEL_B_ID": "20", "CHANNEL_B_LANGUAGE": "de"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            with patch.dict(os.environ, settings, clear=True):
+                data = configuration_data({}, path)
+        self.assertEqual(data["groups"][0]["channels"][:2], [
+            {"id": "10", "language": "en"}, {"id": "20", "language": "de"},
+        ])
 
     def test_invalid_saved_file_does_not_fall_back_to_env(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -502,6 +514,11 @@ class HttpTests(unittest.TestCase):
             env_path = Path(directory) / ".env"
             write_oauth_settings(env_path)
             with ConfigServer(env_path, port=0) as server:
+                server.server_catalog = [{
+                    "id": "1", "name": "server",
+                    "channels": [{"id": "10", "name": "one"}, {"id": "20", "name": "two"}],
+                }]
+                server.catalog_expires_at = time.monotonic() + 60
                 thread = threading.Thread(target=server.serve_forever)
                 thread.start()
                 try:
@@ -584,6 +601,7 @@ class HttpTests(unittest.TestCase):
                     headers = {
                         "Host": host,
                         "Cookie": f"{ADMIN_SESSION_COOKIE}={session_id}",
+                        "X-Guild-ID": "1",
                     }
 
                     conn.request("GET", "/", headers=headers)
@@ -624,8 +642,8 @@ class HttpTests(unittest.TestCase):
                     )
                     self.assertEqual(
                         json.loads(
-                            (env_path.with_name("admin_web_users.json")).read_text()
-                        )["users"],
+                            (env_path.with_name("admin_web_server_users.json")).read_text()
+                        )["servers"]["1"],
                         [{"id": "999", "name": "Helper"}],
                     )
                     conn.request(
@@ -650,10 +668,10 @@ class HttpTests(unittest.TestCase):
                     response.read()
 
                     with patch("web.config_ui.discover_channels", new_callable=AsyncMock) as discover:
-                        discover.return_value = [{"name": "server", "channels": []}]
+                        discover.return_value = [{"id": "1", "name": "server", "channels": []}]
                         with patch.dict(os.environ, {}, clear=True):
                             conn.request(
-                                "POST", "/api/channels", "{}", headers,
+                                "POST", "/api/channels", '{"refresh": true}', headers,
                             )
                             response = conn.getresponse()
                             self.assertEqual(response.status, 200)
@@ -661,7 +679,7 @@ class HttpTests(unittest.TestCase):
                             discover.assert_awaited_once_with("bot-secret")
                             discover.reset_mock()
                             with patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "env-token"}):
-                                conn.request("POST", "/api/channels", "{}", headers)
+                                conn.request("POST", "/api/channels", '{"refresh": true}', headers)
                                 response = conn.getresponse()
                                 self.assertEqual(response.status, 200)
                                 response.read()
@@ -774,11 +792,13 @@ class HttpTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             env_path = Path(directory) / ".env"
             write_oauth_settings(env_path)
-            save_admin_web_users(
-                env_path.with_name("admin_web_users.json"),
-                {"999": "Helper"},
+            save_server_access(
+                env_path.with_name("admin_web_server_users.json"),
+                {"1": {"999": "Helper"}},
             )
             with ConfigServer(env_path, port=0) as server:
+                server.server_catalog = [{"id": "1", "name": "server", "channels": []}]
+                server.catalog_expires_at = time.monotonic() + 60
                 thread = threading.Thread(target=server.serve_forever)
                 thread.start()
                 try:
@@ -822,6 +842,7 @@ class HttpTests(unittest.TestCase):
                     headers = {
                         "Host": host,
                         "Cookie": f"{ADMIN_SESSION_COOKIE}={session_id}",
+                        "X-Guild-ID": "1",
                     }
                     conn.request("GET", "/api/settings", headers=headers)
                     response = conn.getresponse()
@@ -879,6 +900,7 @@ class HttpTests(unittest.TestCase):
                         "Host": host,
                         "Origin": "https://admin.example.test",
                         "Cookie": f"{ADMIN_SESSION_COOKIE}={owner_session_id}",
+                        "X-Guild-ID": "1",
                     }
                     owner_conn.request(
                         "PUT",
@@ -897,6 +919,103 @@ class HttpTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     thread.join()
+
+
+class ServerScopeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.env_path = Path(directory.name) / ".env"
+        write_oauth_settings(self.env_path)
+        save_settings(self.env_path.with_name("settings.json"), example_settings())
+        save_admin_web_users(self.env_path.with_name("admin_web_users.json"), {"888": "Legacy"})
+        save_server_access(
+            self.env_path.with_name("admin_web_server_users.json"), {"1": {"999": "Helper"}},
+        )
+        self.server = ConfigServer(self.env_path, port=0)
+        self.addCleanup(self.server.server_close)
+        self.server.server_catalog = [
+            {"id": "1", "name": "First", "channels": [
+                {"id": "10", "name": "a"}, {"id": "20", "name": "b"},
+            ]},
+            {"id": "2", "name": "Second", "channels": [
+                {"id": "30", "name": "c"}, {"id": "40", "name": "d"},
+            ]},
+        ]
+        self.server.catalog_expires_at = time.monotonic() + 60
+        self.server.sessions = {
+            "owner": ("456", time.monotonic() + 600),
+            "helper": ("999", time.monotonic() + 600),
+            "legacy": ("888", time.monotonic() + 600),
+        }
+        thread = threading.Thread(target=self.server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+
+    def request(
+        self, method: str, path: str, session: str, guild: str = "", data: object = None,
+    ) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            headers = {
+                "Host": "admin.example.test",
+                "Origin": "https://admin.example.test",
+                "Cookie": f"{ADMIN_SESSION_COOKIE}={session}",
+                "X-Guild-ID": guild,
+            }
+            conn.request(method, path, None if data is None else json.dumps(data), headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    def test_isolation_migration_and_per_server_revocation(self) -> None:
+        legacy_path = self.env_path.with_name("admin_web_users.json")
+        legacy_before = legacy_path.read_bytes()
+        code, result = self.request("GET", "/api/servers", "helper")
+        self.assertEqual(code, 200)
+        self.assertEqual([server["id"] for server in result["servers"]], ["1"])
+        self.assertEqual(self.request("GET", "/api/servers", "legacy")[0], 401)
+        self.assertEqual(self.request("GET", "/api/settings", "helper", "2")[0], 403)
+        self.assertEqual(self.request("GET", "/api/settings", "owner", "3")[0], 403)
+        self.assertEqual(self.request("GET", "/api/access-users", "helper", "1")[0], 403)
+
+        mixed = {"groups": [{"name": "mixed", "channels": [
+            {"id": "10", "language": "en"}, {"id": "30", "language": "de"},
+        ]}]}
+        settings_path = self.env_path.with_name("settings.json")
+        before = settings_path.read_bytes()
+        self.assertEqual(self.request("POST", "/api/settings", "helper", "1", mixed)[0], 400)
+        self.assertEqual(self.request("POST", "/api/legacy", "owner", "2", {
+            "name": "chat", "action": "import",
+        })[0], 400)
+        self.assertEqual(settings_path.read_bytes(), before)
+        self.assertEqual(self.request("POST", "/api/legacy", "owner", "1", {
+            "name": "chat", "action": "import",
+        })[0], 200)
+        code, result = self.request("GET", "/api/settings", "helper", "1")
+        self.assertEqual(code, 200)
+        self.assertEqual(result["groups"], example_settings()["groups"])
+        self.assertEqual(result["legacy_groups"], [])
+
+        second = {"groups": [{"name": "chat", "channels": [
+            {"id": "30", "language": "en"}, {"id": "40", "language": "fr"},
+        ]}]}
+        self.assertEqual(self.request("POST", "/api/settings", "owner", "2", second)[0], 200)
+        self.assertEqual(load_channel_groups(settings_path), {
+            "@1/chat": [(10, "en"), (20, "de")],
+            "@2/chat": [(30, "en"), (40, "fr")],
+        })
+        self.assertEqual(self.request("PUT", "/api/access-users", "owner", "2", {
+            "users": [{"id": "999", "name": "Helper"}],
+        })[0], 200)
+        self.assertEqual(self.request("PUT", "/api/access-users", "owner", "1", {"users": []})[0], 200)
+        self.assertEqual(self.request("GET", "/api/settings", "helper", "1")[0], 403)
+        self.assertEqual(self.request("GET", "/api/settings", "helper", "2")[1]["groups"], second["groups"])
+        self.assertEqual(self.request("PUT", "/api/access-users", "owner", "2", {"users": []})[0], 200)
+        self.assertEqual(self.request("GET", "/api/servers", "helper")[0], 401)
+        self.assertEqual(legacy_path.read_bytes(), legacy_before)
 
 
 if __name__ == "__main__":

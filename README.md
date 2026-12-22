@@ -12,10 +12,13 @@ Google Cloud Translation is not currently integrated.
 
 ## Features
 
-- **Channel groups:** Connect two or more channels; messages are translated to
-  every other channel in the group. Separate groups stay independent.
+- **Channel groups:** Connect two or more channels on the same Discord server;
+  messages are translated to every other channel in the group. Separate groups
+  and servers stay independent.
 - **Local configuration UI:** Discover visible Discord channels, search a list
   of 30 common languages, and add channels with **+ Channel hinzufügen**.
+- **Per-server access:** The primary admin can grant other Discord users access
+  to selected servers in the website.
 - **Conversation sync:** Forward attachments, mirror reactions, and propagate
   edits and deletions. Replies include a quoted excerpt of the original.
 - **Fewer API requests:** Skip translation for emoji-only, link-only,
@@ -138,12 +141,14 @@ ADMIN_WEB_PORT=8484
 ```
 
 Register the exact redirect URI in the Discord Developer Portal. The website
-requests only the `identify` OAuth scope. `ADMIN_WEB_OWNER_ID` is always
-authorized and can add or remove other Discord user IDs in the website's
-**Website-Zugriff** section. Initially the allowlist is empty, so only the
-primary admin can sign in. Other allowed users can edit the shared channel
-configuration but cannot manage the allowlist. The list is stored in
-`admin_web_users.json`; the primary admin remains configured in `.env`.
+requests only the `identify` OAuth scope. `ADMIN_WEB_OWNER_ID` can manage every
+server the bot has joined and can add or remove Discord user IDs for the
+selected server in **Website-Zugriff**. Initially each server's allowlist is
+empty, so only the primary admin can sign in. Other allowed users see and edit
+only the servers for which they were explicitly approved; they cannot manage
+website access. Access is based on user IDs, not Discord roles or membership.
+The lists are stored in `admin_web_server_users.json`; the primary admin
+remains configured in `.env`.
 Leave the OAuth settings blank to keep the website disabled. Sessions are
 in-memory, so restarting the website signs out existing sessions.
 
@@ -182,14 +187,15 @@ For initial setup, start the configuration UI on its own:
 python -m web.config_ui
 ```
 
-1. Open the admin website URL printed in the terminal.
-2. The UI loads visible text channels. Use **Discord-Channels laden** to refresh.
+1. Open the admin website URL printed in the terminal and select a Discord server.
+2. The UI loads its visible text channels. Use **Discord-Channels laden** to refresh.
 3. Give the group a unique name starting with an ASCII letter; use only ASCII
    letters, numbers, and underscores.
 4. Select at least two channels and a language for each. Search by German or
    English name or language code inside the dropdown.
 5. Use **+ Channel hinzufügen** for additional channels or **Gruppe hinzufügen**
-   for another independent group. A channel can belong to only one group.
+   for another independent group. All channels in a group must be on the selected
+   server, and a channel can belong to only one group.
 6. Select **Einstellungen speichern**. Restart the bot after any changes.
 
 The UI listens on `ADMIN_WEB_HOST:ADMIN_WEB_PORT`, requires the configured
@@ -214,7 +220,7 @@ an error. Restart the bot after changing channel settings.
 ## How translation works
 
 Each channel has a configured language. A message in one channel is translated
-to the language of every other channel in its group. Routes with the same
+to the language of every other channel in its group on the same server. Routes with the same
 source and target language forward text without a translation request.
 
 The bot ignores messages from bots. It forwards uploaded attachments and GIFs,
@@ -283,13 +289,31 @@ requests are in memory and are lost when the bot stops or restarts.
 | --- | --- |
 | `.env` | Private credentials and model settings. |
 | `settings.json` | Channel groups saved by the UI. |
-| `admin_web_users.json` | Discord user IDs allowed by the primary admin. |
+| `admin_web_server_users.json` | Per-server Discord user IDs allowed by the primary admin. |
+| `admin_web_users.json` | Previous global allowlist, retained for manual migration but no longer used for access. |
 | `translator_state.sqlite3` | Message and reaction associations; the path can be changed with `MESSAGE_STORE_PATH`. |
 | `.env.example` | Template for a new `.env` file. |
 
 Restrict access to configuration and database files. The default private files
 are ignored by Git; if you use a custom database path, ensure it is not
 committed.
+
+### Migrating an existing installation
+
+Back up `.env`, `settings.json`, `admin_web_users.json`, and the message
+database before upgrading. Existing channel groups are retained as unassigned
+groups. The owner can select a server and use **Frühere Gruppen zuordnen** to
+import a group whose channels are all visible on that server. A group spanning
+servers cannot be imported: record its channels and languages, explicitly remove
+the old group, then create separate same-server groups. Until assigned or removed, old groups still
+produce routes within each server, but never between servers.
+
+Existing global website users are **not** automatically granted access to any
+server. The owner must add them separately for each server; the old
+`admin_web_users.json` is left untouched for reference. Existing message
+associations spanning servers are retained but are not synchronized, including
+edits, reactions, and deletions. Associations whose channels cannot currently
+be verified are also skipped.
 
 Existing channel settings in `.env` remain usable until the first UI save.
 The UI loads them for migration; after saving, `settings.json` takes precedence.

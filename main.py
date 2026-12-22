@@ -603,6 +603,32 @@ def channel_groups_from_ui(groups: object) -> dict[str, list[tuple[int, str]]]:
     return parsed
 
 
+def channel_groups_from_data(data: object) -> dict[str, list[tuple[int, str]]]:
+    if not isinstance(data, dict):
+        raise ValueError("Ungültige Channel-Konfiguration.")
+    legacy = data.get("groups")
+    if not isinstance(legacy, list):
+        raise ValueError("Ungültige Channel-Konfiguration.")
+    groups = channel_groups_from_ui(legacy) if legacy else {}
+    servers = data.get("servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("Ungültige Server-Konfiguration.")
+    for server_id, server_groups in servers.items():
+        if (
+            not isinstance(server_id, str)
+            or not server_id.isascii()
+            or not server_id.isdecimal()
+            or int(server_id) <= 0
+            or str(int(server_id)) != server_id
+            or not isinstance(server_groups, list)
+        ):
+            raise ValueError("Ungültige Server-Konfiguration.")
+        for name, channels in (channel_groups_from_ui(server_groups) if server_groups else {}).items():
+            groups[f"@{server_id}/{name}"] = channels
+    _validate_group_channel_ids(groups)
+    return groups
+
+
 def load_channel_groups(path: Path = CHANNEL_SETTINGS_PATH) -> dict[str, list[tuple[int, str]]]:
     if not path.exists():
         return configured_channel_groups()
@@ -610,9 +636,49 @@ def load_channel_groups(path: Path = CHANNEL_SETTINGS_PATH) -> dict[str, list[tu
         data = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError(f"Ungültige Channel-Konfiguration in {path}.") from exc
-    if not isinstance(data, dict):
-        raise ValueError(f"Ungültige Channel-Konfiguration in {path}.")
-    return channel_groups_from_ui(data.get("groups"))
+    return channel_groups_from_data(data)
+
+
+def routes_for_available_guilds(
+    client: discord.Client,
+    groups: dict[str, list[tuple[int, str]]],
+) -> list[TranslationRoute]:
+    routes = []
+    for name, channels in groups.items():
+        expected_guild = int(name[1:].split("/", 1)[0]) if name.startswith("@") else None
+        by_guild: dict[int, list[tuple[int, str]]] = {}
+        for channel_id, language in channels:
+            channel = client.get_channel(channel_id)
+            guild = getattr(channel, "guild", None)
+            if guild is None or guild.unavailable or (
+                expected_guild is not None and guild.id != expected_guild
+            ):
+                logger.warning("Skipping unavailable or incorrectly assigned channel %s.", channel_id)
+                continue
+            by_guild.setdefault(guild.id, []).append((channel_id, language))
+        if len(by_guild) > 1:
+            logger.warning("Translation group '%s' spans servers; cross-server routes are disabled.", name)
+        for guild_channels in by_guild.values():
+            routes.extend(build_translation_routes(guild_channels))
+    return routes
+
+
+def message_group_in_guild(
+    client: discord.Client, store: MessageStore, message_id: int, guild_id: int | None,
+) -> bool:
+    group = store.group_for_message(message_id)
+    if group is None or guild_id is None:
+        return False
+    for copy in group[1]:
+        channel = client.get_channel(copy.channel_id)
+        guild = getattr(channel, "guild", None)
+        if guild is None or guild.unavailable or guild.id != guild_id:
+            logger.warning(
+                "Skipping synchronization for message %s: its stored channels cannot be verified in one server.",
+                message_id,
+            )
+            return False
+    return True
 
 
 def build_group_translation_routes(
@@ -1437,12 +1503,18 @@ async def run_bot() -> None:
         client, routes, store,
         translator_factory=translator_factory,
     )
+    translator.routes.clear()
 
     @client.event
     async def on_ready() -> None:
-        for group_name, channels in channel_groups.items():
-            logger.info("Translation group '%s':", group_name)
-            log_bot_ready(client.user, channels)
+        safe_routes = routes_for_available_guilds(client, channel_groups)
+        translator.routes = {}
+        for route in safe_routes:
+            translator.routes.setdefault(route.source_channel_id, []).append(route)
+        logger.info(
+            "Logged in as %s; %d verified same-server translation routes active.",
+            client.user, len(safe_routes),
+        )
 
     @client.event
     async def on_message(message: discord.Message) -> None:
@@ -1450,25 +1522,31 @@ async def run_bot() -> None:
 
     @client.event
     async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent) -> None:
-        await translator.handle_event(lambda: translator.on_raw_message_edit(payload))
+        if message_group_in_guild(client, store, payload.message_id, payload.guild_id):
+            await translator.handle_event(lambda: translator.on_raw_message_edit(payload))
 
     @client.event
     async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent) -> None:
-        await translator.handle_event(lambda: translator.on_raw_message_delete(payload))
+        if message_group_in_guild(client, store, payload.message_id, payload.guild_id):
+            await translator.handle_event(lambda: translator.on_raw_message_delete(payload))
 
     @client.event
     async def on_raw_bulk_message_delete(
         payload: discord.RawBulkMessageDeleteEvent,
     ) -> None:
-        await translator.handle_event(lambda: translator.on_raw_bulk_message_delete(payload))
+        for message_id in payload.message_ids:
+            if message_group_in_guild(client, store, message_id, payload.guild_id):
+                await translator.handle_event(lambda: translator.delete_message_copies(message_id))
 
     @client.event
     async def on_raw_reaction_add(payload: discord.RawReactionActionEvent) -> None:
-        await translator.handle_event(lambda: translator.on_raw_reaction_add(payload))
+        if message_group_in_guild(client, store, payload.message_id, payload.guild_id):
+            await translator.handle_event(lambda: translator.on_raw_reaction_add(payload))
 
     @client.event
     async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent) -> None:
-        await translator.handle_event(lambda: translator.on_raw_reaction_remove(payload))
+        if message_group_in_guild(client, store, payload.message_id, payload.guild_id):
+            await translator.handle_event(lambda: translator.on_raw_reaction_remove(payload))
 
     try:
         await client.start(token)
