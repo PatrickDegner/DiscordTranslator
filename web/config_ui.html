@@ -7,19 +7,30 @@
   <link rel="icon" type="image/jpeg" href="/logo.jpg">
   <style>
     :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #10131d; color: #eef0ff; }
-    body { max-width: 860px; margin: 0 auto; padding: 2rem 1rem 5rem; }
-    .branding { display: flex; align-items: center; gap: 1rem; }
-    .branding img { width: 72px; height: 72px; border-radius: 50%; }
-    h1 { margin-bottom: .3rem; } h2 { margin-top: 0; font-size: 1.15rem; }
+    * { box-sizing: border-box; }
+    body { max-width: 1100px; margin: 0 auto; padding: 1.5rem 1.25rem 5rem; background: radial-gradient(ellipse at top, #222b48 0, #10131d 42rem); min-height: 100vh; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding-bottom: 1.5rem; border-bottom: 1px solid #343d55; }
+    .branding { display: flex; align-items: center; gap: .85rem; }
+    .branding img { width: 56px; height: 56px; border-radius: 16px; }
+    .branding strong, .branding small { display: block; }
+    .branding small, .eyebrow { color: #a7b7f9; font-size: .72rem; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+    .page-heading { padding: 2rem 0 .5rem; }
+    h1 { margin: .3rem 0; font-size: clamp(1.7rem, 4vw, 2.4rem); } h2 { margin: 0; font-size: 1.15rem; }
     p, small { color: #b6bed6; line-height: 1.5; }
-    .panel, fieldset { background: #1b2030; border: 1px solid #343d55; border-radius: 12px; padding: 1.3rem; margin: 1rem 0; }
-    fieldset { margin: .8rem 0; } legend { padding: 0 .4rem; }
-    label { display: block; font-size: .9rem; margin: .75rem 0 .3rem; }
-    input, select { box-sizing: border-box; width: 100%; padding: .7rem; border: 1px solid #49536e; border-radius: 6px; background: #101520; color: inherit; }
-    input:focus, select:focus { outline: 2px solid #8c9eff; }
-    .row { display: grid; grid-template-columns: 2fr 1fr; gap: .8rem; }
-    button { border: 0; border-radius: 6px; padding: .7rem 1rem; cursor: pointer; background: #7289da; color: white; font-weight: 600; margin: .5rem .5rem 0 0; }
-    button.secondary { background: #39435c; }
+    .page-heading p { max-width: 65ch; margin: .5rem 0; }
+    .panel { background: #1b2030; border: 1px solid #343d55; border-radius: 16px; padding: 1.5rem; margin: 1rem 0; box-shadow: 0 14px 40px #090c1466; }
+    fieldset { min-width: 0; background: #151a28; border: 1px solid #343d55; border-radius: 12px; padding: 1.1rem; margin: 1rem 0; }
+    legend { padding: 0 .5rem; color: #d7dfff; font-weight: 700; }
+    label { display: block; font-size: .9rem; font-weight: 600; margin: .75rem 0 .3rem; }
+    input, select { width: 100%; padding: .75rem; border: 1px solid #49536e; border-radius: 8px; background: #101520; color: inherit; font: inherit; }
+    input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid #aebcff; outline-offset: 2px; }
+    .row { display: grid; grid-template-columns: 2fr 1fr; gap: 1rem; }
+    button { border: 1px solid transparent; border-radius: 8px; padding: .7rem 1rem; cursor: pointer; background: #7289da; color: white; font: inherit; font-weight: 700; margin: .5rem .5rem 0 0; }
+    button:hover:not(:disabled) { filter: brightness(1.12); }
+    button.secondary { background: #2a3247; border-color: #46516d; }
+    .topbar button { margin: 0; }
+    .save-bar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem 1rem; }
+    .save-bar p { margin: .5rem 0 0; }
     button:disabled { opacity: .55; cursor: not-allowed; }
     .channel { padding-bottom: .6rem; border-bottom: 1px solid #343d55; }
     .remove-channel { grid-column: 1 / -1; justify-self: end; margin: 0; }
@@ -38,31 +49,57 @@
     #access-user-status { min-height: 1.5em; }
     .error { color: #ff9a9a; } .success { color: #9ce0b1; }
     @media (max-width: 650px) { .access-user-row { grid-template-columns: 1fr 1fr; } }
-    @media (max-width: 550px) { .row { grid-template-columns: 1fr; gap: 0; } .access-user-row { grid-template-columns: 1fr; } }
+    @media (max-width: 550px) {
+      body { padding: 1rem .75rem 3rem; }
+      .branding img { width: 44px; height: 44px; }
+      .panel { padding: 1rem; }
+      .row { grid-template-columns: 1fr; gap: 0; }
+      .access-user-row { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
-  <div class="branding">
-    <img src="/logo.jpg" alt="Discord Translator Logo" width="72" height="72">
-    <h1>Discord Translator</h1>
+  <header class="topbar">
+    <div class="branding">
+      <img src="/logo.jpg" alt="Discord Translator Logo" width="56" height="56">
+      <div><strong>Discord Translator</strong><small>Admin-Bereich</small></div>
+    </div>
+    <button type="button" class="secondary" id="logout">Abmelden</button>
+  </header>
+  <main>
+  <div class="page-heading">
+    <span class="eyebrow">Übersetzung verwalten</span>
+    <h1>Channel-Gruppen</h1>
+    <p>Verbinde Channels und wähle ihre Sprachen. Gespeicherte Änderungen gelten nach einem Neustart des Bots.</p>
   </div>
-  <p>Channel-Gruppen konfigurieren. Änderungen gelten nach einem Neustart des Bots.</p>
-  <button type="button" class="secondary" id="logout">Abmelden</button>
+  <section class="panel">
+    <label for="server-selector">Discord-Server</label>
+    <select id="server-selector" disabled><option value="">Server werden geladen …</option></select>
+    <p id="server-status" role="status" aria-live="polite"></p>
+  </section>
   <form id="form">
     <section class="panel">
       <h2>Channel-Gruppen</h2>
-      <p>Der Bot zeigt die für ihn sichtbaren Text-Channels seiner Server an. Innerhalb einer Gruppe wird in beide Richtungen übersetzt. Sprachen lassen sich nach Name oder Code suchen.</p>
-      <button type="button" class="secondary" id="load-channels">Discord-Channels laden</button>
+      <p>Wähle sichtbare Text-Channels dieses Servers. Innerhalb einer Gruppe wird in beide Richtungen übersetzt; serverübergreifende Übersetzungen sind nicht möglich.</p>
+      <button type="button" class="secondary" id="load-channels" disabled>Discord-Channels laden</button>
       <p id="channel-status" role="status" aria-live="polite"></p>
       <div id="groups"></div>
       <button type="button" class="secondary" id="add-group" disabled>Gruppe hinzufügen</button>
     </section>
-    <button type="submit" id="save" disabled>Einstellungen speichern</button>
-    <p id="status" role="status" aria-live="polite"></p>
+    <div class="save-bar">
+      <button type="submit" id="save" disabled>Einstellungen speichern</button>
+      <p id="status" role="status" aria-live="polite"></p>
+    </div>
   </form>
+  <section class="panel" id="legacy-panel" hidden>
+    <h2>Frühere Gruppen zuordnen</h2>
+    <p>Diese Gruppen sind noch keinem Server zugeordnet. Importiere eine Gruppe in den gewählten Server oder entferne sie ausdrücklich. Alle Channels einer importierten Gruppe müssen auf diesem Server sichtbar sein.</p>
+    <div id="legacy-groups"></div>
+    <p id="legacy-status" role="status" aria-live="polite"></p>
+  </section>
   <section class="panel" id="access-user-panel" hidden>
     <h2>Website-Zugriff</h2>
-    <p>Nur der Hauptadmin kann weitere Discord-Benutzer freischalten. Freigeschaltete Benutzer können dieselbe Channel-Konfiguration verwalten. Ist die Liste leer, kann sich nur ADMIN_WEB_OWNER_ID anmelden.</p>
+    <p>Nur der Hauptadmin kann Benutzer für den gewählten Server freischalten. Diese Benutzer können nur die Server verwalten, für die sie ausdrücklich freigeschaltet wurden.</p>
     <form id="access-user-form">
       <div class="row">
         <label>Discord-Benutzer-ID
@@ -77,10 +114,16 @@
     <div id="access-user-list" aria-live="polite"></div>
     <p id="access-user-status" role="status" aria-live="polite"></p>
   </section>
+  </main>
   <script>
     const groups = document.querySelector("#groups");
     const status = document.querySelector("#status");
     const channelStatus = document.querySelector("#channel-status");
+    const serverSelector = document.querySelector("#server-selector");
+    const serverStatus = document.querySelector("#server-status");
+    const legacyPanel = document.querySelector("#legacy-panel");
+    const legacyGroups = document.querySelector("#legacy-groups");
+    const legacyStatus = document.querySelector("#legacy-status");
     const accessUserPanel = document.querySelector("#access-user-panel");
     const accessUserForm = document.querySelector("#access-user-form");
     const accessUserIdInput = document.querySelector("#access-user-id");
@@ -88,10 +131,23 @@
     const accessUserList = document.querySelector("#access-user-list");
     const accessUserStatus = document.querySelector("#access-user-status");
     let servers = [];
+    let selectedServer = "";
+    let settingsDirty = false;
+    let settingsRevision = 0;
     let languages = [];
     let accessUsers = [];
     let channelsLoaded = false;
     let pickerIndex = 0;
+    const settingsForm = document.querySelector("#form");
+    function markSettingsDirty() { settingsDirty = true; settingsRevision++; }
+    settingsForm.addEventListener("input", markSettingsDirty);
+    settingsForm.addEventListener("change", markSettingsDirty);
+    settingsForm.addEventListener("click", event => {
+      if (event.target.closest("#add-group, .remove-channel, .language-option") ||
+          (event.target.closest("fieldset button") && !event.target.closest(".language-toggle"))) {
+        markSettingsDirty();
+      }
+    });
     const el = (tag, text) => { const node = document.createElement(tag); if (text) node.textContent = text; return node; };
     function input(label, value, placeholder) {
       const wrapper = el("div"), caption = el("label", label), field = el("input");
@@ -262,6 +318,7 @@
     async function request(path = "/api/settings", options = {}) {
       const headers = new Headers(options.headers || {});
       headers.set("Content-Type", "application/json");
+      if (selectedServer) headers.set("X-Guild-ID", selectedServer);
       const response = await fetch(path, {...options, headers, credentials: "same-origin"});
       const result = await response.json();
       if (response.status === 401) location.assign("/login");
@@ -271,6 +328,39 @@
         throw error;
       }
       return result;
+    }
+    function renderLegacyGroups(items) {
+      legacyGroups.replaceChildren();
+      legacyPanel.hidden = !items.length;
+      for (const group of items) {
+        const row = el("div");
+        const label = el("p", `${group.name}: ${group.channels.filter(channel => channel.id).map(channel => `${channel.id} (${channel.language})`).join(", ")}`);
+        const importButton = el("button", "In diesen Server importieren");
+        importButton.type = "button"; importButton.className = "secondary";
+        const deleteButton = el("button", "Alte Gruppe entfernen");
+        deleteButton.type = "button"; deleteButton.className = "secondary";
+        async function changeLegacy(action) {
+          const prompt = action === "delete" ? `Alte Gruppe "${group.name}" wirklich entfernen?` : "Die Gruppe importieren?";
+          if (!confirm(prompt + (settingsDirty ? " Ungespeicherte Änderungen gehen verloren." : ""))) return;
+          importButton.disabled = true; deleteButton.disabled = true;
+          serverSelector.disabled = true;
+          try {
+            const result = await request("/api/legacy", {
+              method: "POST", body: JSON.stringify({name: group.name, action})
+            });
+            await loadServer();
+            legacyStatus.textContent = result.message; legacyStatus.className = "success";
+          } catch (error) {
+            legacyStatus.textContent = error.message; legacyStatus.className = "error";
+            importButton.disabled = false; deleteButton.disabled = false;
+          } finally {
+            serverSelector.disabled = false;
+          }
+        }
+        importButton.onclick = () => changeLegacy("import");
+        deleteButton.onclick = () => changeLegacy("delete");
+        row.append(label, importButton, deleteButton); legacyGroups.appendChild(row);
+      }
     }
     function renderAccessUsers() {
       accessUserList.replaceChildren();
@@ -297,6 +387,7 @@
     }
     async function saveAccessUsers(users) {
       accessUserStatus.textContent = "Speichere …"; accessUserStatus.className = "";
+      serverSelector.disabled = true;
       try {
         const result = await request("/api/access-users", {
           method: "PUT", body: JSON.stringify({users})
@@ -309,6 +400,8 @@
         accessUserStatus.textContent = error.message;
         accessUserStatus.className = "error";
         return false;
+      } finally {
+        serverSelector.disabled = false;
       }
     }
     async function loadAccessUsers() {
@@ -343,11 +436,11 @@
         location.replace("/logged-out");
       } catch (error) { status.textContent = error.message; status.className = "error"; }
     };
-    async function loadChannels() {
+    async function loadChannels(refresh = false) {
       const button = document.querySelector("#load-channels");
       button.disabled = true; channelStatus.className = ""; channelStatus.textContent = "Discord-Channels werden geladen …";
       try {
-        const data = await request("/api/channels", {method: "POST", body: "{}"});
+        const data = await request("/api/channels", {method: "POST", body: JSON.stringify({refresh})});
         servers = data.servers; channelsLoaded = true;
         groups.querySelectorAll(".channel-id").forEach(select => updateChannelOptions(select, select.value));
         const count = servers.reduce((total, server) => total + server.channels.length, 0);
@@ -356,11 +449,15 @@
       } catch (error) { channelStatus.textContent = error.message; channelStatus.className = "error"; }
       finally { button.disabled = false; }
     }
-    document.querySelector("#load-channels").onclick = loadChannels;
+    document.querySelector("#load-channels").onclick = () => loadChannels(true);
     document.querySelector("#add-group").onclick = () => addGroup();
     document.querySelector("#form").onsubmit = async event => {
       event.preventDefault();
       status.textContent = "Speichere …"; status.className = "";
+      serverSelector.disabled = true;
+      const saveButton = document.querySelector("#save");
+      saveButton.disabled = true;
+      const revision = settingsRevision;
       const data = {
         groups: [...groups.children].map(box => ({
           name: box.querySelector(".group-name").value,
@@ -372,17 +469,58 @@
       };
       try {
         const result = await request("/api/settings", {method: "POST", body: JSON.stringify(data)});
+        if (settingsRevision === revision) settingsDirty = false;
         status.textContent = result.message; status.className = "success";
       } catch (error) { status.textContent = error.message; status.className = "error"; }
+      finally { serverSelector.disabled = false; saveButton.disabled = false; }
     };
-    Promise.all([request(), request("/api/languages")]).then(([data, languageData]) => {
+    async function loadServer() {
+      serverSelector.disabled = true;
+      document.querySelector("#add-group").disabled = true;
+      document.querySelector("#save").disabled = true;
+      document.querySelector("#load-channels").disabled = true;
+      groups.replaceChildren(); servers = []; channelsLoaded = false;
+      accessUserPanel.hidden = true; legacyPanel.hidden = true;
+      accessUserIdInput.value = ""; accessUserNameInput.value = "";
+      status.textContent = ""; channelStatus.textContent = ""; legacyStatus.textContent = "";
+      accessUserStatus.textContent = ""; settingsDirty = false; settingsRevision = 0;
+      try {
+        const data = await request();
+        data.groups.forEach(addGroup);
+        renderLegacyGroups(data.legacy_groups);
+        document.querySelector("#add-group").disabled = false;
+        document.querySelector("#save").disabled = false;
+        await Promise.all([loadAccessUsers(), loadChannels()]);
+      } catch (error) {
+        status.textContent = error.message; status.className = "error";
+      } finally {
+        serverSelector.disabled = false;
+      }
+    }
+    serverSelector.onchange = async () => {
+      const next = serverSelector.value;
+      if ((settingsDirty || accessUserIdInput.value || accessUserNameInput.value) &&
+          !confirm("Server wechseln? Ungespeicherte Änderungen gehen verloren.")) {
+        serverSelector.value = selectedServer;
+        return;
+      }
+      selectedServer = next;
+      await loadServer();
+    };
+    Promise.all([request("/api/servers"), request("/api/languages")]).then(async ([serverData, languageData]) => {
       languages = languageData.languages;
-      data.groups.forEach(addGroup);
-      document.querySelector("#add-group").disabled = false;
-      document.querySelector("#save").disabled = false;
-      loadAccessUsers();
-      loadChannels();
-    }).catch(error => { status.textContent = error.message; status.className = "error"; });
+      serverSelector.replaceChildren();
+      if (!serverData.servers.length) {
+        serverSelector.appendChild(el("option", "Keine freigeschalteten Server verfügbar"));
+        serverStatus.textContent = "Für dieses Konto ist kein verfügbarer Server freigeschaltet.";
+        return;
+      }
+      for (const server of serverData.servers) {
+        const option = el("option", server.name); option.value = server.id; serverSelector.appendChild(option);
+      }
+      selectedServer = serverSelector.value;
+      await loadServer();
+    }).catch(error => { serverStatus.textContent = error.message; serverStatus.className = "error"; });
   </script>
 </body>
 </html>

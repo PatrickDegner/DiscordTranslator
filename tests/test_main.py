@@ -25,7 +25,9 @@ from main import (
     configured_channels,
     configured_translator_factory,
     log_bot_ready,
+    message_group_in_guild,
     retry_discord_request,
+    routes_for_available_guilds,
     run_bot,
     required_channel_id,
     split_message,
@@ -298,6 +300,7 @@ class FakeMessage:
 class FakeChannel:
     def __init__(self, channel_id: int) -> None:
         self.id = channel_id
+        self.guild = SimpleNamespace(id=1, unavailable=False)
         self.messages: dict[int, FakeMessage] = {}
         self.sent: list[FakeMessage] = []
         self.available_webhooks: list[FakeWebhook] = []
@@ -415,6 +418,29 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
             translator_factory=translator_factory or DirectionalTranslator,
         )
         return translator, fake_client, store
+
+    async def test_server_boundaries_for_legacy_routes_and_saved_messages(self) -> None:
+        _, client, store = self.make_translator()
+        client.channels[10].guild = SimpleNamespace(id=1, unavailable=False)
+        client.channels[20].guild = SimpleNamespace(id=1, unavailable=False)
+        client.channels[30].guild = SimpleNamespace(id=2, unavailable=False)
+        routes = routes_for_available_guilds(client, {
+            "legacy": [(10, "en"), (20, "de"), (30, "fr")],
+            "@2/incorrect": [(10, "en"), (30, "fr")],
+        })
+        self.assertEqual(
+            {(route.source_channel_id, route.target_channel_id) for route in routes},
+            {(10, 20), (20, 10)},
+        )
+        group_id = store.create_group(123, 10)
+        store.add_copy(group_id, 456, 20)
+        self.assertTrue(message_group_in_guild(client, store, 123, 1))
+        store.add_copy(group_id, 789, 30)
+        self.assertFalse(message_group_in_guild(client, store, 123, 1))
+        self.assertFalse(message_group_in_guild(client, store, 789, 2))
+        self.assertFalse(message_group_in_guild(client, store, 123, None))
+        client.channels.pop(30)
+        self.assertFalse(message_group_in_guild(client, store, 123, 1))
 
     async def test_translates_to_every_other_channel(self) -> None:
         translator, client, store = self.make_translator()
@@ -1451,6 +1477,48 @@ class TranslatorConfigurationTests(unittest.TestCase):
 
 
 class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_blocks_cross_server_routes_and_legacy_synchronization(self) -> None:
+        client = FakeClient()
+        client.channels[10].guild = SimpleNamespace(id=1, unavailable=False)
+        client.channels[20].guild = SimpleNamespace(id=1, unavailable=False)
+        client.channels[30].guild = SimpleNamespace(id=2, unavailable=False)
+        store = MessageStore(":memory:")
+        legacy_group = store.create_group(800, 10)
+        store.add_copy(legacy_group, 801, 30)
+        events = {}
+
+        def register(func):
+            events[func.__name__] = func
+            return func
+
+        async def start(_token):
+            await events["on_message"](make_source_message(client.channels[10], message_id=100))
+            self.assertFalse(client.channels[20].sent)
+            await events["on_ready"]()
+            await events["on_message"](make_source_message(client.channels[10], message_id=101))
+            self.assertEqual(len(client.channels[20].sent), 1)
+            self.assertFalse(client.channels[30].sent)
+            payload = SimpleNamespace(message_id=800, guild_id=1)
+            await events["on_raw_message_delete"](payload)
+            await events["on_raw_reaction_add"](payload)
+            await events["on_raw_message_edit"](payload)
+            await events["on_raw_bulk_message_delete"](
+                SimpleNamespace(message_ids={800}, guild_id=1),
+            )
+            self.assertIsNotNone(store.group_for_message(800))
+
+        startup_client = SimpleNamespace(
+            event=register, start=start, user=client.user,
+            get_channel=client.get_channel, fetch_channel=client.fetch_channel,
+        )
+        with patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token"}, clear=True), \
+             patch("main.load_dotenv"), \
+             patch("main.load_channel_groups", return_value={"legacy": [(10, "en"), (20, "de"), (30, "fr")]}), \
+             patch("main.configured_translator_factory", return_value=DirectionalTranslator), \
+             patch("main.discord.Client", return_value=startup_client), \
+             patch("main.MessageStore", return_value=store):
+            await run_bot()
+
     async def test_fallback_model_is_loaded_from_environment(self) -> None:
         client = SimpleNamespace(event=lambda func: func, start=AsyncMock())
         settings = {
