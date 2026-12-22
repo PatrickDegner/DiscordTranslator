@@ -1274,8 +1274,9 @@ class ChannelTranslator:
 
     async def send_local_translation(
         self, message: discord.Message, group_id: int, translated: str,
+        source_language: str, target_language: str,
     ) -> None:
-        chunks = split_message(f"🌐 {translated}")
+        chunks = self.format_local_translation(translated, source_language, target_language)
         async with self.channel_queues.setdefault(message.channel.id, asyncio.Lock()):
             for index, chunk in enumerate(chunks):
                 kwargs: dict[str, object] = {"allowed_mentions": discord.AllowedMentions.none()}
@@ -1290,6 +1291,12 @@ class ChannelTranslator:
                     logger.exception("Could not send in-channel translation for message %s.", message.id)
                     break
                 self.store.add_copy(group_id, sent.id, message.channel.id)
+
+    @staticmethod
+    def format_local_translation(text: str, source_language: str, target_language: str) -> list[str]:
+        source = normalized_language_code(source_language).upper()
+        target = normalized_language_code(target_language).upper()
+        return split_message(f"🌐 {source} → {target}\n\n{text}")
 
     async def resolve_reply_quote(
         self,
@@ -1352,7 +1359,11 @@ class ChannelTranslator:
                     return
                 local_text = self.single_channel_translation(content, single_languages, translated)
                 if local_text:
-                    await self.send_local_translation(message, group_id, local_text)
+                    target = self.single_channel_target(single_languages, translated.detected_language)
+                    assert translated.detected_language is not None and target is not None
+                    await self.send_local_translation(
+                        message, group_id, local_text, translated.detected_language, target,
+                    )
                 return
 
             assert source_routes is not None
@@ -1396,7 +1407,10 @@ class ChannelTranslator:
                 and translated.translations[source_key] != content
             ):
                 route_tasks.append(asyncio.create_task(
-                    self.send_local_translation(message, group_id, translated.translations[source_key])
+                    self.send_local_translation(
+                        message, group_id, translated.translations[source_key],
+                        translated.detected_language, source_key,
+                    )
                 ))
             try:
                 await asyncio.gather(*route_tasks)
@@ -1410,20 +1424,24 @@ class ChannelTranslator:
             self.pending_origins.pop(message.id, None)
 
     @staticmethod
-    def single_channel_translation(
-        content: str, languages: tuple[str, str], translated: TranslatedMessage,
-    ) -> str:
-        detected = (
-            normalized_language_code(translated.detected_language)
-            if translated.detected_language else None
-        )
+    def single_channel_target(languages: tuple[str, str], detected_language: str | None) -> str | None:
+        if not detected_language:
+            return None
+        detected = normalized_language_code(detected_language)
         first, second = (normalized_language_code(language) for language in languages)
         if detected == first:
-            text = translated.translations[second]
-        elif detected == second:
-            text = translated.translations[first]
-        else:
+            return second
+        if detected == second:
+            return first
+        return None
+
+    def single_channel_translation(
+        self, content: str, languages: tuple[str, str], translated: TranslatedMessage,
+    ) -> str:
+        target = self.single_channel_target(languages, translated.detected_language)
+        if target is None:
             return ""
+        text = translated.translations[target]
         return text if text != content else ""
 
     async def fetch_channel_message(
@@ -1625,7 +1643,15 @@ class ChannelTranslator:
                 else ""
             )
         )
-        chunks = split_message(f"🌐 {local_text}") if local_text else []
+        if local_text:
+            target = (
+                self.single_channel_target(single_languages, translated_message.detected_language)
+                if single_languages is not None else source_key
+            )
+            assert translated_message.detected_language is not None and target is not None
+            chunks = self.format_local_translation(local_text, translated_message.detected_language, target)
+        else:
+            chunks = []
         async with self.channel_queues.setdefault(payload.channel_id, asyncio.Lock()):
             for index, chunk in enumerate(chunks):
                 if index < len(local_copies):
