@@ -83,9 +83,9 @@ reach and restrict access with a firewall. If overriding the tunnel's origin
 - A channel belongs to at most one group or single-channel translation.
 - Search the language picker by German, English, or Russian name, or by code.
 - The integrated dashboard uses the running bot's Discord connection. **Load
-  Discord channels** fetches channels again; if the bot is disconnected, retry
-  once it reconnects. The standalone dashboard connects on first use and retains
-  its server and channel list until the refresh button is used.
+  Discord channels** opens a separate temporary connection to refresh the list.
+  The standalone dashboard connects on first use and retains its server and
+  channel list until the refresh button is used.
 - The running bot reloads saved changes within 20 seconds. If reload fails,
   it logs the error and retains its previous routes.
 - Paused or removed channels stop receiving new translations, but translations
