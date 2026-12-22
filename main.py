@@ -42,6 +42,7 @@ TEXT_PATTERN = regex.compile(r"\p{L}")
 DISCORD_RETRY_DELAY = 15.0
 TRANSLATION_CACHE_MAX_ENTRIES = 512
 TRANSLATION_SEGMENT_MARKER = "<|DT_SEGMENT|>"
+CHANNEL_SETTINGS_POLL_SECONDS = 2.0
 T = TypeVar("T")
 
 
@@ -1490,7 +1491,7 @@ async def run_bot() -> None:
         raise ValueError("DISCORD_BOT_TOKEN must be set in the .env file.")
 
     translator_factory = configured_translator_factory()
-    channel_groups = load_channel_groups()
+    channel_groups = load_channel_groups(CHANNEL_SETTINGS_PATH)
     routes = build_group_translation_routes(channel_groups)
     translator_factory(source="en", target="de")
 
@@ -1504,17 +1505,72 @@ async def run_bot() -> None:
         translator_factory=translator_factory,
     )
     translator.routes.clear()
+    settings_file_seen = CHANNEL_SETTINGS_PATH.exists()
+    settings_error: str | None = None
+    settings_watcher: asyncio.Task[None] | None = None
+
+    def refresh_routes(*, force: bool = False) -> None:
+        nonlocal channel_groups, settings_file_seen, settings_error
+        try:
+            if CHANNEL_SETTINGS_PATH.exists():
+                settings_file_seen = True
+                updated_groups = load_channel_groups(CHANNEL_SETTINGS_PATH)
+            elif settings_file_seen:
+                raise FileNotFoundError(f"Channel settings file not found: {CHANNEL_SETTINGS_PATH}")
+            else:
+                updated_groups = channel_groups
+        except (OSError, ValueError) as exc:
+            error = str(exc)
+            if error != settings_error:
+                logger.error("Could not reload channel settings; keeping current routes: %s", exc)
+                settings_error = error
+            if not force:
+                return
+            updated_groups = channel_groups
+        else:
+            settings_error = None
+        if not force and updated_groups == channel_groups:
+            return
+        safe_routes = routes_for_available_guilds(client, updated_groups)
+        new_routes: dict[int, list[TranslationRoute]] = {}
+        for route in safe_routes:
+            new_routes.setdefault(route.source_channel_id, []).append(route)
+            translator.channel_queues.setdefault(route.target_channel_id, asyncio.Lock())
+        translator.routes = new_routes
+        channel_groups = updated_groups
+        logger.info("%d verified same-server translation routes active.", len(safe_routes))
+
+    async def watch_channel_settings() -> None:
+        while True:
+            await asyncio.sleep(CHANNEL_SETTINGS_POLL_SECONDS)
+            refresh_routes()
+
+    def report_watcher_failure(task: asyncio.Task[None]) -> None:
+        if not task.cancelled():
+            error = task.exception()
+            if error is not None:
+                logger.error("Channel settings watcher stopped.", exc_info=error)
 
     @client.event
     async def on_ready() -> None:
-        safe_routes = routes_for_available_guilds(client, channel_groups)
-        translator.routes = {}
-        for route in safe_routes:
-            translator.routes.setdefault(route.source_channel_id, []).append(route)
-        logger.info(
-            "Logged in as %s; %d verified same-server translation routes active.",
-            client.user, len(safe_routes),
-        )
+        nonlocal settings_watcher
+        refresh_routes(force=True)
+        if settings_watcher is None:
+            settings_watcher = asyncio.create_task(watch_channel_settings())
+            settings_watcher.add_done_callback(report_watcher_failure)
+        logger.info("Logged in as %s.", client.user)
+
+    @client.event
+    async def on_guild_available(_guild: discord.Guild) -> None:
+        refresh_routes(force=True)
+
+    @client.event
+    async def on_guild_join(_guild: discord.Guild) -> None:
+        refresh_routes(force=True)
+
+    @client.event
+    async def on_guild_channel_create(_channel: discord.abc.GuildChannel) -> None:
+        refresh_routes(force=True)
 
     @client.event
     async def on_message(message: discord.Message) -> None:
@@ -1552,6 +1608,9 @@ async def run_bot() -> None:
         await client.start(token)
     finally:
         try:
+            if settings_watcher is not None:
+                settings_watcher.cancel()
+                await asyncio.gather(settings_watcher, return_exceptions=True)
             await translator.close()
         finally:
             store.close()

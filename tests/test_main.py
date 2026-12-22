@@ -5,6 +5,7 @@ from collections.abc import Callable
 import io
 import json
 import os
+from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -1477,6 +1478,102 @@ class TranslatorConfigurationTests(unittest.TestCase):
 
 
 class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_saved_channel_changes_reload_without_restart(self) -> None:
+        from web.config_ui import save_configuration
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            client = FakeClient()
+            store = MessageStore(":memory:")
+            events = {}
+            translators = []
+
+            def save(channels):
+                save_configuration(path, {"groups": [], "servers": {
+                    "1": [{"name": "chat", "channels": [
+                        {"id": str(channel_id), "language": language}
+                        for channel_id, language in channels
+                    ]}],
+                }})
+
+            def register(func):
+                events[func.__name__] = func
+                return func
+
+            def create_translator(*args, **kwargs):
+                translator = ChannelTranslator(*args, **kwargs)
+                translators.append(translator)
+                return translator
+
+            async def wait_for_routes(expected):
+                async def wait():
+                    while {
+                        (route.source_channel_id, route.target_channel_id, route.target_language)
+                        for routes in translators[0].routes.values()
+                        for route in routes
+                    } != expected:
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(wait(), timeout=2)
+
+            async def start(_token):
+                await events["on_ready"]()
+                await wait_for_routes({(10, 20, "de"), (20, 10, "en")})
+                original_lock = translators[0].channel_queues[20]
+
+                save([(10, "en"), (20, "de"), (30, "ru")])
+                await wait_for_routes({
+                    (10, 20, "de"), (10, 30, "ru"), (20, 10, "en"),
+                    (20, 30, "ru"), (30, 10, "en"), (30, 20, "de"),
+                })
+                await events["on_message"](make_source_message(client.channels[10], message_id=101))
+                self.assertEqual(len(client.channels[20].sent), 1)
+                self.assertEqual(len(client.channels[30].sent), 1)
+                self.assertIs(translators[0].channel_queues[20], original_lock)
+
+                save([(10, "en"), (30, "fr")])
+                await wait_for_routes({(10, 30, "fr"), (30, 10, "en")})
+                await events["on_message"](make_source_message(client.channels[10], message_id=102))
+                await events["on_message"](make_source_message(client.channels[20], message_id=103))
+                self.assertEqual(len(client.channels[20].sent), 1)
+                self.assertEqual(len(client.channels[30].sent), 2)
+
+                with self.assertLogs("discord_translator", level="ERROR") as captured:
+                    path.write_text("{", encoding="utf-8")
+                    async def wait_for_error():
+                        while not captured.output:
+                            await asyncio.sleep(0.01)
+                    await asyncio.wait_for(wait_for_error(), timeout=2)
+                    await events["on_ready"]()
+                await wait_for_routes({(10, 30, "fr"), (30, 10, "en")})
+
+                with self.assertLogs("discord_translator", level="ERROR") as captured:
+                    path.unlink()
+                    await asyncio.wait_for(wait_for_error(), timeout=2)
+                await wait_for_routes({(10, 30, "fr"), (30, 10, "en")})
+
+                client.channels[30].guild = SimpleNamespace(id=2, unavailable=False)
+                await events["on_guild_channel_create"](client.channels[30])
+                await wait_for_routes(set())
+                client.channels[30].guild = SimpleNamespace(id=1, unavailable=False)
+                save([(10, "en"), (20, "de")])
+                await wait_for_routes({(10, 20, "de"), (20, 10, "en")})
+                self.assertIs(translators[0].channel_queues[20], original_lock)
+
+            startup_client = SimpleNamespace(
+                event=register, start=start, user=client.user,
+                get_channel=client.get_channel, fetch_channel=client.fetch_channel,
+            )
+            save([(10, "en"), (20, "de")])
+            with patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token"}, clear=True), \
+                 patch("main.load_dotenv"), \
+                 patch("main.CHANNEL_SETTINGS_PATH", path), \
+                 patch("main.CHANNEL_SETTINGS_POLL_SECONDS", 0.01), \
+                 patch("main.configured_translator_factory", return_value=DirectionalTranslator), \
+                 patch("main.discord.Client", return_value=startup_client), \
+                 patch("main.ChannelTranslator", side_effect=create_translator), \
+                 patch("main.MessageStore", return_value=store):
+                await run_bot()
+
     async def test_bot_blocks_cross_server_routes_and_legacy_synchronization(self) -> None:
         client = FakeClient()
         client.channels[10].guild = SimpleNamespace(id=1, unavailable=False)
