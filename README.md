@@ -237,6 +237,8 @@ provider detects its language and translates it into all languages needed by the
 group in one request. The bot forwards each result to its configured channel
 on the same server. If the detected language differs from the original channel,
 the bot also replies there with a translation, without mentioning the author.
+In-channel replies show the detected and target language codes on a separate
+header line, so first-line Markdown remains intact.
 The original message is not changed. For uncertain or mixed-language detection,
 the bot skips the in-channel reply but still translates to the other channels.
 
