@@ -227,9 +227,13 @@ it, but reactions and deletions for previously tracked messages can still sync.
 
 ## How translation works
 
-Each channel has a configured language. A message in one channel is translated
-to the language of every other channel in its group on the same server. Routes with the same
-source and target language forward text without a translation request.
+Each channel has a configured language. For each text message, the selected
+provider detects its language and translates it into all languages needed by the
+group in one request. The bot forwards each result to its configured channel
+on the same server. If the detected language differs from the original channel,
+the bot also replies there with a translation, without mentioning the author.
+The original message is not changed. For uncertain or mixed-language detection,
+the bot skips the in-channel reply but still translates to the other channels.
 
 The bot ignores messages from bots. It forwards uploaded attachments and GIFs,
 preserves source links for Discord previews, and forwards an embed-only image
@@ -242,20 +246,22 @@ timestamps, and backtick-formatted code stay outside requests even when mixed
 with text. Standard emoji and numbers accompanying text may be sent with that
 text.
 
-This filter is heuristic, not language detection: unformatted code or other
-non-chat content containing letters can still be sent. Separate text segments
-are batched into one request per source/target language pair; if the provider
-does not preserve the segment marker, the bot retries those segments
-individually to preserve the message. Results are reused across destination
-channels and repeated text in a bounded in-memory cache, which is cleared when
-the bot stops. A message can still require multiple requests for multiple
-destination languages. Check the selected provider's privacy terms and pricing
+This filter is heuristic: unformatted code or other non-chat content containing
+letters can still be sent. Translatable segments are sent together, and protected
+content is restored locally. The provider must return every requested language
+and segment; invalid or incomplete results are logged and not delivered.
+Results are reused across repeated text and matching destination languages in a
+bounded in-memory cache, which is cleared when the bot stops. Retries may require
+additional requests. Check the selected provider's privacy terms and pricing
 before use.
 
 Reactions are mirrored through Discord without a translation request. Translated
 replies include a plain-text quote rather than a native Discord reply bar.
 Message associations are stored in SQLite so edits, reactions, and deletions
-can continue to synchronize after a restart. The database is not age-pruned:
+can continue to synchronize after a restart. In-channel translations are updated
+or removed when the original is edited and participate in the same synchronization.
+Language detection is not always accurate, especially for short messages.
+The database is not age-pruned:
 removing older associations would stop those messages from synchronizing edits,
 reactions, and deletions. Deleting any tracked message removes the rest of its
 group when permissions allow.
@@ -336,3 +342,19 @@ With the virtual environment activated, run:
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+An optional live evaluation sends five synthetic messages to the configured
+translation provider and checks language detection, translations, and preserved
+tokens. It uses the same `.env` provider settings as the bot and may incur API
+charges. It does not connect to Discord or read real messages. Translation
+checks use a few keywords and are not a complete measure of translation quality;
+the detected language for the ambiguous short message is reported without
+requiring a particular answer.
+
+```powershell
+$env:RUN_LIVE_LLM_EVAL = "1"
+python -m unittest discover -s tests -p test_live_translation_eval.py -v
+```
+
+On macOS or Linux, use
+`RUN_LIVE_LLM_EVAL=1 python -m unittest discover -s tests -p test_live_translation_eval.py -v`.
