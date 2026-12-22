@@ -100,11 +100,11 @@ class HelperTests(unittest.TestCase):
         markdown = "## Status\n\n- Item\n```text\nexample\n```"
         self.assertEqual(
             ChannelTranslator.format_local_translation(markdown, "German", "eng"),
-            ["🌐 DE → EN\n\n" + markdown],
+            ["🌐 DE → EN\n" + markdown],
         )
         self.assertEqual(
             ChannelTranslator.format_local_translation("# Heading", "yue", "eo"),
-            ["🌐 YUE → EO\n\n# Heading"],
+            ["🌐 YUE → EO\n# Heading"],
         )
         chunks = ChannelTranslator.format_local_translation("word " * 800, "de", "en")
         self.assertGreater(len(chunks), 1)
@@ -480,7 +480,7 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
                 "Привет <@123> https://example.test `code` мир",
             )
         local = client.channels[10].sent[0]
-        self.assertEqual(local.content, "🌐 DE → EN\n\nHello <@123> https://example.test `code` world")
+        self.assertEqual(local.content, "🌐 DE → EN\nHello <@123> https://example.test `code` world")
         self.assertIs(local.send_kwargs["reference"], source)
         self.assertFalse(local.send_kwargs["mention_author"])
         self.assertNotIn("files", local.send_kwargs)
@@ -515,13 +515,13 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         source.content = "Hallo"
         await translator.on_raw_message_edit(payload)
         local = client.channels[10].sent[0]
-        self.assertEqual(local.content, "🌐 DE → EN\n\nen:Hallo")
+        self.assertEqual(local.content, "🌐 DE → EN\nen:Hallo")
         self.assertIs(local.send_kwargs["reference"], source)
         self.assertEqual(client.channels[20].sent[0].content, "Hallo")
 
         source.content = "Guten Tag"
         await translator.on_raw_message_edit(payload)
-        self.assertEqual(local.content, "🌐 DE → EN\n\nen:Guten Tag")
+        self.assertEqual(local.content, "🌐 DE → EN\nen:Guten Tag")
         self.assertEqual(len(client.channels[10].sent), 1)
 
         source.content = "Hello"
@@ -609,7 +609,7 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         source = make_source_message(client.channels[10], content="Hello", attachments=[object()])
         await translator.on_message(source)
         local = client.channels[10].sent[0]
-        self.assertEqual(local.content, "🌐 EN → DE\n\nde:Hello")
+        self.assertEqual(local.content, "🌐 EN → DE\nde:Hello")
         self.assertIs(local.send_kwargs["reference"], source)
         self.assertNotIn("files", local.send_kwargs)
         self.assertEqual(calls, [("Hello", ["de", "en"])])
@@ -617,7 +617,7 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         payload = SimpleNamespace(message_id=source.id, channel_id=10)
         source.content = "Hallo"
         await translator.on_raw_message_edit(payload)
-        self.assertEqual(local.content, "🌐 DE → EN\n\nen:Hallo")
+        self.assertEqual(local.content, "🌐 DE → EN\nen:Hallo")
         emoji = SimpleNamespace(id=None, name="👍")
         await translator.on_raw_reaction_add(SimpleNamespace(user_id=1234, message_id=source.id, emoji=emoji))
         self.assertEqual(local.reactions_added, [emoji])
@@ -628,7 +628,7 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         source.content = "Hello"
         await translator.on_raw_message_edit(payload)
         replacement = client.channels[10].sent[-1]
-        self.assertEqual(replacement.content, "🌐 EN → DE\n\nde:Hello")
+        self.assertEqual(replacement.content, "🌐 EN → DE\nde:Hello")
         await translator.on_raw_message_delete(SimpleNamespace(message_id=source.id))
         self.assertTrue(replacement.deleted)
         self.assertIsNone(store.group_for_message(source.id))
@@ -653,7 +653,7 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.channels[10].sent, [])
         source.content = "Hallo"
         await translator.on_raw_message_edit(SimpleNamespace(message_id=source.id, channel_id=10))
-        self.assertEqual(client.channels[10].sent[0].content, "🌐 DE → EN\n\nen:Hallo")
+        self.assertEqual(client.channels[10].sent[0].content, "🌐 DE → EN\nen:Hallo")
         await translator.on_message(make_source_message(client.channels[10], message_id=124, content="`hello`"))
         self.assertEqual(calls, ["ok", "Hallo"])
 
@@ -1783,14 +1783,14 @@ class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
                 await events["on_ready"]()
                 await wait_for_singles({10: ("en", "de")})
                 await events["on_message"](make_source_message(client.channels[10], message_id=101))
-                self.assertEqual(client.channels[10].sent[0].content, "🌐 EN → DE\n\nen>de:Hello")
+                self.assertEqual(client.channels[10].sent[0].content, "🌐 EN → DE\nen>de:Hello")
                 lock = translators[0].channel_queues[10]
                 save([{"id": "20", "languages": ["en", "fr"]}])
                 await wait_for_singles({20: ("en", "fr")})
                 await events["on_message"](make_source_message(client.channels[10], message_id=102))
                 await events["on_message"](make_source_message(client.channels[20], message_id=103))
                 self.assertEqual(len(client.channels[10].sent), 1)
-                self.assertEqual(client.channels[20].sent[0].content, "🌐 EN → FR\n\nen>fr:Hello")
+                self.assertEqual(client.channels[20].sent[0].content, "🌐 EN → FR\nen>fr:Hello")
                 self.assertIs(translators[0].channel_queues[10], lock)
                 client.channels[20].guild = SimpleNamespace(id=2, unavailable=False)
                 with self.assertLogs("discord_translator", level="WARNING"):

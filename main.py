@@ -1296,7 +1296,7 @@ class ChannelTranslator:
     def format_local_translation(text: str, source_language: str, target_language: str) -> list[str]:
         source = normalized_language_code(source_language).upper()
         target = normalized_language_code(target_language).upper()
-        return split_message(f"🌐 {source} → {target}\n\n{text}")
+        return split_message(f"🌐 {source} → {target}\n{text}")
 
     async def resolve_reply_quote(
         self,
