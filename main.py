@@ -45,7 +45,7 @@ TEXT_PATTERN = regex.compile(r"\p{L}")
 DISCORD_RETRY_DELAY = 15.0
 TRANSLATION_CACHE_MAX_ENTRIES = 512
 TRANSLATION_SEGMENT_MARKER = "<|DT_SEGMENT|>"
-CHANNEL_SETTINGS_POLL_SECONDS = 2.0
+CHANNEL_SETTINGS_POLL_SECONDS = 20.0
 PROVIDER_RETRY_MAX_DELAY = 30.0
 TRANSLATE_FROM_HERE_LIMIT = 10
 CONTEXT_RECENT_MESSAGES = 3
@@ -2486,7 +2486,11 @@ async def sync_discord_commands(client: discord.Client, tree: app_commands.Comma
         await client.http.upsert_global_command(application_id, command.to_dict(tree))
 
 
-async def run_bot() -> None:
+class DiscoveryServer(Protocol):
+    live_discovery: Callable[[bool], list[dict]] | None
+
+
+async def run_bot(discovery_server: DiscoveryServer | None = None) -> None:
     load_dotenv()
 
     token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
@@ -2502,6 +2506,10 @@ async def run_bot() -> None:
     intents.message_content = True
     intents.reactions = True
     client = discord.Client(intents=intents)
+    if discovery_server is not None:
+        from web.config_ui import live_discovery
+
+        discovery_server.live_discovery = live_discovery(client, asyncio.get_running_loop())
     store = MessageStore(os.getenv("MESSAGE_STORE_PATH", "translator_state.sqlite3"))
     translator = ChannelTranslator(
         client, routes, store,
@@ -2659,6 +2667,10 @@ async def run_application() -> None:
     except (OSError, ValueError) as exc:
         raise ValueError(f"Could not start admin website: {exc}") from exc
 
+    def bot_not_ready(_refresh: bool) -> list[dict]:
+        raise RuntimeError("Discord bot is not ready; please try again.")
+
+    server.live_discovery = bot_not_ready
     with server:
         thread = threading.Thread(target=server.serve_forever, name="admin-website", daemon=True)
         thread.start()
@@ -2667,7 +2679,7 @@ async def run_application() -> None:
             server.server_address[0], server.server_port, server.public_origin,
         )
         try:
-            await run_bot()
+            await run_bot(server)
         finally:
             server.shutdown()
             thread.join()

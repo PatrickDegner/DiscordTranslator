@@ -122,7 +122,7 @@ configured URL, sign in with Discord, and:
 2. Under **Channel groups**, add a group and select at least two channels and
    their languages. Alternatively, use **Single-channel translations**.
 3. Optionally add glossary entries or pause individual channels.
-4. Select **Save settings**. A running bot picks up changes within a few seconds.
+4. Select **Save settings**. A running bot picks up changes within 20 seconds.
 
 Stop the bot with `Ctrl+C`. For standalone setup, run `python -m web.config_ui`
 instead; stop that process before starting the bot to avoid a port conflict.
