@@ -157,7 +157,7 @@ ADMIN_WEB_PORT=8484
 Register the exact redirect URI in the Discord Developer Portal. The website
 requests only the `identify` OAuth scope. `ADMIN_WEB_OWNER_ID` can manage every
 server the bot has joined and can add or remove Discord user IDs for the
-selected server under **Einstellungen → Website-Zugriff**. Initially each server's allowlist is
+selected server on the **Website access** tab. Initially each server's allowlist is
 empty, so only the primary admin can sign in. Other allowed users see and edit
 only the servers for which they were explicitly approved; they cannot manage
 website access. Access is based on user IDs, not Discord roles or membership.
@@ -206,7 +206,10 @@ python -m web.config_ui
 ```
 
 1. Open the admin website URL printed in the terminal, choose a website language
-   if desired, and select a Discord server.
+   if desired, and select a Discord server. Use the tabs to switch between
+   channel groups, single-channel translations, the glossary, and website access.
+   Channel and glossary edits share the **Save settings** button; website access
+   changes are saved separately.
 2. The UI loads its visible text channels. Use **Discord-Channels laden** to refresh.
 3. Give the group a unique name starting with an ASCII letter; use only ASCII
    letters, numbers, and underscores.

@@ -32,11 +32,11 @@
     .topbar-controls { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; }
     .topbar-controls select { width: auto; }
     .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-    dialog { width: min(760px, calc(100% - 2rem)); max-height: calc(100% - 2rem); overflow-y: auto; padding: 1.5rem; color: inherit; background: #1b2030; border: 1px solid #49536e; border-radius: 16px; }
-    dialog::backdrop { background: #090c14cc; }
-    .dialog-heading { display: flex; align-items: start; justify-content: space-between; gap: 1rem; }
-    .dialog-heading button { margin: 0; }
-    dialog .panel { background: #151a28; box-shadow: none; }
+    .tabs { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1.5rem; }
+    .tabs button { margin: 0; background: #2a3247; border-color: #46516d; }
+    .tabs button[aria-selected="true"] { background: #7289da; border-color: #a7b7f9; }
+    .empty-state, .help { color: #b6bed6; }
+    [hidden] { display: none !important; }
     .save-bar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem 1rem; }
     .save-bar p { margin: .5rem 0 0; }
     button:disabled { opacity: .55; cursor: not-allowed; }
@@ -76,7 +76,6 @@
       <div><strong>Discord Translator</strong><small data-i18n="admin">Admin-Bereich</small></div>
     </div>
     <div class="topbar-controls">
-      <button type="button" class="secondary" id="open-settings"><span aria-hidden="true">⚙</span> <span data-i18n="settings">Einstellungen</span></button>
       <label class="visually-hidden" for="ui-language" data-i18n="uiLanguage">Website-Sprache</label>
       <select id="ui-language" data-language-selector data-i18n-aria-label="uiLanguage" aria-label="Website-Sprache">
         <option value="de">Deutsch</option><option value="en">English</option><option value="ru">Русский</option>
@@ -87,32 +86,44 @@
   <main>
   <div class="page-heading">
     <span class="eyebrow" data-i18n="eyebrow">Übersetzung verwalten</span>
-    <h1 data-i18n="groups">Channel-Gruppen</h1>
+    <h1 data-i18n="dashboardTitle">Übersetzungseinstellungen</h1>
     <p data-i18n="description">Verbinde Channels und wähle ihre Sprachen. Der laufende Bot übernimmt Änderungen innerhalb weniger Sekunden.</p>
   </div>
   <section class="panel">
     <label for="server-selector" data-i18n="server">Discord-Server</label>
     <select id="server-selector" disabled><option value="" data-i18n="loadingServers">Server werden geladen …</option></select>
     <p id="server-status" role="status" aria-live="polite"></p>
+    <p id="server-help" class="help" data-i18n="serverLoadHelp" hidden>Prüfe deine Verbindung und versuche es erneut.</p>
+    <button type="button" class="secondary" id="retry-server" data-i18n="retry" hidden>Erneut versuchen</button>
+    <button type="button" class="secondary" id="load-channels" data-i18n="loadChannels" disabled>Discord-Channels laden</button>
+    <p id="channel-status" role="status" aria-live="polite"></p>
+    <p id="channel-help" class="help" data-i18n="channelLoadHelp" hidden>Prüfe deine Verbindung und ob der Bot Zugriff auf diesen Server und seine Channels hat. Versuche es dann erneut.</p>
   </section>
+  <nav class="tabs" role="tablist" data-i18n-aria-label="settingsSections" aria-label="Einstellungsbereiche">
+    <button type="button" role="tab" id="tab-groups" aria-controls="panel-groups" aria-selected="true" data-i18n="groups">Channel-Gruppen</button>
+    <button type="button" role="tab" id="tab-single" aria-controls="panel-single" aria-selected="false" tabindex="-1" data-i18n="singleChannels">Einzelne Channel-Übersetzungen</button>
+    <button type="button" role="tab" id="tab-glossary" aria-controls="panel-glossary" aria-selected="false" tabindex="-1" data-i18n="glossary">Glossar</button>
+    <button type="button" role="tab" id="tab-access" aria-controls="panel-access" aria-selected="false" tabindex="-1" data-i18n="accessTitle">Website-Zugriff</button>
+  </nav>
   <form id="form">
-    <section class="panel">
+    <section class="panel" id="panel-groups" role="tabpanel" aria-labelledby="tab-groups">
       <h2 data-i18n="groups">Channel-Gruppen</h2>
       <p data-i18n="groupHelp">Wähle sichtbare Text-Channels dieses Servers. Innerhalb einer Gruppe wird in beide Richtungen übersetzt; serverübergreifende Übersetzungen sind nicht möglich.</p>
-      <button type="button" class="secondary" id="load-channels" data-i18n="loadChannels" disabled>Discord-Channels laden</button>
-      <p id="channel-status" role="status" aria-live="polite"></p>
+      <p class="empty-state" id="groups-empty" data-i18n="groupsEmpty" hidden>Noch keine Gruppen. Füge eine Gruppe hinzu, um Channels zu verbinden.</p>
       <div id="groups"></div>
       <button type="button" class="secondary" id="add-group" data-i18n="addGroup" disabled>Gruppe hinzufügen</button>
     </section>
-    <section class="panel">
+    <section class="panel" id="panel-single" role="tabpanel" aria-labelledby="tab-single" hidden>
       <h2 data-i18n="singleChannels">Einzelne Channel-Übersetzungen</h2>
       <p data-i18n="singleHelp">Übersetze in einem Channel zwischen zwei Sprachen. Dieser Channel darf keiner Gruppe angehören.</p>
+      <p class="empty-state" id="single-empty" data-i18n="singleEmpty" hidden>Noch keine Einzelübersetzungen. Füge eine hinzu, um in einem Channel zu übersetzen.</p>
       <div id="single-channels"></div>
       <button type="button" class="secondary" id="add-single" data-i18n="addSingle" disabled>Einzelübersetzung hinzufügen</button>
     </section>
-    <section class="panel">
+    <section class="panel" id="panel-glossary" role="tabpanel" aria-labelledby="tab-glossary" hidden>
       <h2 data-i18n="glossary">Glossar</h2>
       <p data-i18n="glossaryHelp">Lege Begriffe für ein Sprachpaar fest. Gleiche Begriffe bleiben unverändert.</p>
+      <p class="empty-state" id="glossary-empty" data-i18n="glossaryEmpty" hidden>Das Glossar ist leer. Füge einen Begriff hinzu, um eine bevorzugte Übersetzung festzulegen.</p>
       <div id="glossary"></div>
       <button type="button" class="secondary" id="add-glossary" data-i18n="addGlossary" disabled>Begriff hinzufügen</button>
     </section>
@@ -121,16 +132,11 @@
       <p id="status" role="status" aria-live="polite"></p>
     </div>
   </form>
-  </main>
-  <dialog id="settings-dialog" aria-labelledby="settings-title">
-    <div class="dialog-heading">
-      <div><h2 id="settings-title" data-i18n="settings">Einstellungen</h2>
-        <p data-i18n="settingsDescription">Website-Zugriff für den gewählten Server verwalten.</p></div>
-      <button type="button" class="secondary" id="close-settings" data-i18n="close">Schließen</button>
-    </div>
-    <p id="settings-notice" data-i18n="settingsNotice">Website-Zugriffe können nur vom Hauptadmin verwaltet werden.</p>
-  <section class="panel" id="access-user-panel" hidden>
+  <section class="panel" id="panel-access" role="tabpanel" aria-labelledby="tab-access" hidden>
     <h2 data-i18n="accessTitle">Website-Zugriff</h2>
+    <p data-i18n="settingsDescription">Website-Zugriff für den gewählten Server verwalten.</p>
+    <p id="settings-notice" data-i18n="settingsNotice">Website-Zugriffe können nur vom Hauptadmin verwaltet werden.</p>
+  <div id="access-user-panel" hidden>
     <p data-i18n="accessHelp">Nur der Hauptadmin kann Benutzer für den gewählten Server freischalten. Diese Benutzer können nur die Server verwalten, für die sie ausdrücklich freigeschaltet wurden.</p>
     <form id="access-user-form">
       <div class="row">
@@ -145,8 +151,9 @@
     </form>
     <div id="access-user-list" aria-live="polite"></div>
     <p id="access-user-status" role="status" aria-live="polite"></p>
+  </div>
   </section>
-  </dialog>
+  </main>
   <script src="/i18n.js"></script>
   <script>
     const i18n = window.translatorI18n;
@@ -156,20 +163,41 @@
     const singleChannels = document.querySelector("#single-channels");
     const status = document.querySelector("#status");
     const channelStatus = document.querySelector("#channel-status");
+    const channelHelp = document.querySelector("#channel-help");
     const serverSelector = document.querySelector("#server-selector");
     const serverStatus = document.querySelector("#server-status");
+    const serverHelp = document.querySelector("#server-help");
+    const retryServer = document.querySelector("#retry-server");
     const accessUserPanel = document.querySelector("#access-user-panel");
     const accessUserForm = document.querySelector("#access-user-form");
     const accessUserIdInput = document.querySelector("#access-user-id");
     const accessUserNameInput = document.querySelector("#access-user-name");
     const accessUserList = document.querySelector("#access-user-list");
     const accessUserStatus = document.querySelector("#access-user-status");
-    const settingsDialog = document.querySelector("#settings-dialog");
     const settingsNotice = document.querySelector("#settings-notice");
-    document.querySelector("#open-settings").onclick = () => settingsDialog.showModal();
-    document.querySelector("#close-settings").onclick = () => settingsDialog.close();
-    settingsDialog.addEventListener("keydown", event => {
-      if (event.key === "Escape") { event.preventDefault(); settingsDialog.close(); }
+    const tabs = [...document.querySelectorAll('[role="tab"]')];
+    const saveBar = document.querySelector(".save-bar");
+    function selectTab(tab, focus = false) {
+      for (const item of tabs) {
+        const selected = item === tab;
+        item.setAttribute("aria-selected", String(selected));
+        item.tabIndex = selected ? 0 : -1;
+        document.getElementById(item.getAttribute("aria-controls")).hidden = !selected;
+      }
+      saveBar.hidden = tab.id === "tab-access";
+      if (focus) tab.focus();
+    }
+    tabs.forEach(tab => tab.addEventListener("click", () => selectTab(tab)));
+    document.querySelector('[role="tablist"]').addEventListener("keydown", event => {
+      const current = tabs.indexOf(document.activeElement);
+      if (current < 0) return;
+      let next;
+      if (event.key === "ArrowRight") next = (current + 1) % tabs.length;
+      else if (event.key === "ArrowLeft") next = (current + tabs.length - 1) % tabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = tabs.length - 1;
+      else return;
+      event.preventDefault(); selectTab(tabs[next], true);
     });
     let servers = [];
     let selectedServer = "";
@@ -180,6 +208,24 @@
     let channelsLoaded = false;
     let pickerIndex = 0;
     const settingsForm = document.querySelector("#form");
+    let routingInvalid = false;
+    settingsForm.addEventListener("invalid", event => {
+      const panel = event.target.closest('[role="tabpanel"]');
+      if (routingInvalid) {
+        if (panel && panel.hidden) event.preventDefault();
+        return;
+      }
+      if (panel) {
+        routingInvalid = true;
+        selectTab(document.getElementById(panel.getAttribute("aria-labelledby")));
+        setTimeout(() => { routingInvalid = false; }, 0);
+      }
+    }, true);
+    function updateEmptyStates() {
+      document.querySelector("#groups-empty").hidden = groups.children.length > 0;
+      document.querySelector("#single-empty").hidden = singleChannels.children.length > 0;
+      document.querySelector("#glossary-empty").hidden = glossary.children.length > 0;
+    }
     function markSettingsDirty() { settingsDirty = true; settingsRevision++; }
     settingsForm.addEventListener("input", markSettingsDirty);
     settingsForm.addEventListener("change", markSettingsDirty);
@@ -194,7 +240,7 @@
       const node = el(tag); i18n.message(node, key, values); return node;
     }
     function showError(node, error) {
-      if (error.translationKey) i18n.message(node, error.translationKey);
+      if (error.translationKey) i18n.message(node, error.translationKey, error.translationValues);
       else i18n.error(node, error.message || t("requestFailed"));
       node.className = "error";
     }
@@ -389,14 +435,15 @@
       const add = translated("button", "addChannel");
       add.type = "button"; add.className = "secondary"; add.onclick = () => addChannel();
       const remove = translated("button", "removeGroup");
-      remove.type = "button"; remove.className = "secondary"; remove.onclick = () => box.remove();
+      remove.type = "button"; remove.className = "secondary"; remove.onclick = () => { box.remove(); updateEmptyStates(); };
       box.append(channelList, add, remove); groups.appendChild(box);
+      updateEmptyStates();
     }
     function addSingleChannel(channel = {id: "", languages: []}) {
       const box = el("fieldset"), row = el("div");
       row.className = "row";
       const remove = translated("button", "removeSingle");
-      remove.type = "button"; remove.className = "secondary"; remove.onclick = () => box.remove();
+      remove.type = "button"; remove.className = "secondary"; remove.onclick = () => { box.remove(); updateEmptyStates(); };
       box.append(translated("legend", "singleChannel"), channelSelect("singleChannel", channel.id, true));
       row.append(
         languageSelect(channel.languages[0], true, "firstLanguage"),
@@ -404,6 +451,7 @@
         remove
       );
       box.append(row, channelOptions(channel)); singleChannels.appendChild(box);
+      updateEmptyStates();
     }
     function addGlossaryEntry(entry = {}) {
       const box = el("fieldset"), languagesRow = el("div"), termsRow = el("div");
@@ -416,9 +464,10 @@
         label.appendChild(field); termsRow.appendChild(label);
       }
       const remove = translated("button", "removeGlossary");
-      remove.type = "button"; remove.className = "secondary"; remove.onclick = () => box.remove();
+      remove.type = "button"; remove.className = "secondary"; remove.onclick = () => { box.remove(); updateEmptyStates(); };
       box.append(translated("legend", "glossaryEntry"), languagesRow, termsRow, remove);
       glossary.appendChild(box);
+      updateEmptyStates();
     }
     document.querySelector("#add-glossary").onclick = () => addGlossaryEntry();
     async function request(path = "/api/settings", options = {}) {
@@ -434,7 +483,16 @@
         networkError.translationKey = "networkFailed";
         throw networkError;
       }
-      const result = await response.json();
+      let result;
+      try {
+        result = await response.json();
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        const invalidResponse = new Error(t("invalidResponse", {status: response.status}));
+        invalidResponse.translationKey = "invalidResponse";
+        invalidResponse.translationValues = {status: response.status};
+        throw invalidResponse;
+      }
       if (response.status === 401) location.assign("/login");
       if (!response.ok) {
         const error = new Error(result.error || t("requestFailed"));
@@ -516,11 +574,12 @@
       try {
         await request("/logout", {method: "POST"});
         location.replace("/logged-out");
-      } catch (error) { showError(status, error); }
+      } catch (error) { showError(serverStatus, error); }
     };
     async function loadChannels(refresh = false) {
       const button = document.querySelector("#load-channels");
-      button.disabled = true; channelStatus.className = ""; i18n.message(channelStatus, "loadingChannels");
+      button.disabled = true; channelStatus.className = ""; channelHelp.hidden = true;
+      i18n.message(channelStatus, "loadingChannels");
       try {
         const data = await request("/api/channels", {method: "POST", body: JSON.stringify({refresh})});
         servers = data.servers; channelsLoaded = true;
@@ -528,7 +587,7 @@
         const count = servers.reduce((total, server) => total + server.channels.length, 0);
         i18n.message(channelStatus, count ? "channelsLoaded" : "noChannels", {count});
         channelStatus.className = count ? "success" : "error";
-      } catch (error) { showError(channelStatus, error); }
+      } catch (error) { showError(channelStatus, error); channelHelp.hidden = false; }
       finally { button.disabled = false; }
     }
     document.querySelector("#load-channels").onclick = () => loadChannels(true);
@@ -579,10 +638,12 @@
       document.querySelector("#save").disabled = true;
       document.querySelector("#load-channels").disabled = true;
       groups.replaceChildren(); singleChannels.replaceChildren(); glossary.replaceChildren(); servers = []; channelsLoaded = false;
+      document.querySelectorAll(".empty-state").forEach(node => { node.hidden = true; });
       accessUserPanel.hidden = true;
       accessUserIdInput.value = ""; accessUserNameInput.value = "";
       [status, channelStatus, accessUserStatus].forEach(i18n.clear);
       [status, channelStatus, accessUserStatus].forEach(node => { node.className = ""; });
+      i18n.clear(serverStatus); serverStatus.className = ""; serverHelp.hidden = true; retryServer.hidden = true; channelHelp.hidden = true;
       i18n.message(settingsNotice, "settingsNotice"); settingsNotice.className = ""; settingsNotice.hidden = false;
       settingsDirty = false; settingsRevision = 0;
       try {
@@ -590,13 +651,15 @@
         data.groups.forEach(addGroup);
         data.single_channels.forEach(addSingleChannel);
         data.glossary.forEach(addGlossaryEntry);
+        updateEmptyStates();
         document.querySelector("#add-group").disabled = false;
         document.querySelector("#add-single").disabled = false;
         document.querySelector("#add-glossary").disabled = false;
         document.querySelector("#save").disabled = false;
         await Promise.all([loadAccessUsers(), loadChannels()]);
       } catch (error) {
-        showError(status, error);
+        showError(serverStatus, error); serverHelp.hidden = false;
+        retryServer.hidden = false; retryServer.onclick = loadServer;
       } finally {
         serverSelector.disabled = false;
       }
@@ -611,20 +674,29 @@
       selectedServer = next;
       await loadServer();
     };
-    Promise.all([request("/api/servers"), request("/api/languages")]).then(async ([serverData, languageData]) => {
-      languages = languageData.languages;
-      serverSelector.replaceChildren();
-      if (!serverData.servers.length) {
-        serverSelector.appendChild(translated("option", "noServers"));
-        i18n.message(serverStatus, "noServersHelp");
-        return;
+    async function initialize() {
+      retryServer.hidden = true; serverHelp.hidden = true; i18n.clear(serverStatus); serverStatus.className = "";
+      try {
+        const [serverData, languageData] = await Promise.all([request("/api/servers"), request("/api/languages")]);
+        languages = languageData.languages;
+        serverSelector.replaceChildren();
+        if (!serverData.servers.length) {
+          serverSelector.appendChild(translated("option", "noServers"));
+          i18n.message(serverStatus, "noServersHelp");
+          retryServer.hidden = false; retryServer.onclick = initialize;
+          return;
+        }
+        for (const server of serverData.servers) {
+          const option = el("option", server.name); option.value = server.id; serverSelector.appendChild(option);
+        }
+        selectedServer = serverSelector.value;
+        await loadServer();
+      } catch (error) {
+        showError(serverStatus, error); serverHelp.hidden = false;
+        retryServer.hidden = false; retryServer.onclick = initialize;
       }
-      for (const server of serverData.servers) {
-        const option = el("option", server.name); option.value = server.id; serverSelector.appendChild(option);
-      }
-      selectedServer = serverSelector.value;
-      await loadServer();
-    }).catch(error => { showError(serverStatus, error); });
+    }
+    initialize();
     document.addEventListener("translator-language-change", () => {
       settingsForm.querySelectorAll(".channel-id").forEach(select => updateChannelOptions(select, select.value));
       settingsForm.querySelectorAll(".language-picker").forEach(picker => picker.updateLocale());
