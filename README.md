@@ -19,6 +19,7 @@ within one channel, or translate messages privately with Google Gemini or OpenAI
 | **Single-channel translation** | Translate between two languages in one channel. |
 | **Private translations** | Translate one message or up to 10 messages from a chosen point. |
 | **Glossaries** | Give the model preferred terms for each server and language pair. |
+| **Conversation context** | Use recent same-channel messages and replies to help translate natural Discord and gaming slang. |
 | **Conversation sync** | Forward attachments and sync edits, reactions, and deletions; use native replies when possible. |
 | **Public threads** | Mirror conversations across grouped channels. Private threads are ignored. |
 | **Admin dashboard** | Configure channels, languages, per-channel controls, and website access. |
