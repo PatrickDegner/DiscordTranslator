@@ -82,7 +82,11 @@ reach and restrict access with a firewall. If overriding the tunnel's origin
 - A group needs at least two channels, all on the selected server.
 - A channel belongs to at most one group or single-channel translation.
 - Search the language picker by German, English, or Russian name, or by code.
-- The running bot reloads saved changes within a few seconds. If reload fails,
+- The integrated dashboard uses the running bot's Discord connection. **Load
+  Discord channels** fetches channels again; if the bot is disconnected, retry
+  once it reconnects. The standalone dashboard connects on first use and retains
+  its server and channel list until the refresh button is used.
+- The running bot reloads saved changes within 20 seconds. If reload fails,
   it logs the error and retains its previous routes.
 - Paused or removed channels stop receiving new translations, but translations
   already in progress can finish. Existing tracked messages can still synchronize.
@@ -136,7 +140,7 @@ translation commands do not include conversation context.
 
 ## Private translations
 
-- **Translate privately** translates the selected message; **Translate from
+- **Translate message** translates the selected message; **Translate from
   here** includes that message and up to nine newer messages existing when the
   command was invoked, in chronological order.
 - Only the requester sees the result. Empty messages count toward the limit;
@@ -145,6 +149,8 @@ translation commands do not include conversation context.
   Translation can stop early if the private interaction expires.
 - The saved `/translation-language` override takes precedence over Discord's
   interaction locale. Regional variants are reduced to language codes.
+- The **Translate message** menu name follows the user's Discord language for
+  supported locales and falls back to English. Translation replies remain private.
 - Commands work in servers, not DMs. Global commands are registered at bot
   startup and may take time to appear. Same-named global commands are updated;
   other global commands are left alone.

@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import gettext
 import hmac
 import html
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -256,6 +258,54 @@ def available_languages() -> list[dict]:
     )
 
 
+async def catalog_from_client(client: discord.Client, *, refresh: bool = False) -> list[dict]:
+    if not client.is_ready():
+        raise RuntimeError("Discord bot is not ready; please try again.")
+    servers = []
+    for guild in client.guilds:
+        if guild.unavailable:
+            raise RuntimeError(f"Discord-Server {guild.name} ist derzeit nicht verfügbar.")
+        member = guild.me
+        if member is None:
+            if client.user is None:
+                raise RuntimeError("Das Discord-Botkonto konnte nicht geladen werden.")
+            member = await guild.fetch_member(client.user.id)
+        if refresh:
+            fetched = await guild.fetch_channels()
+            categories = {
+                channel.id: channel.name
+                for channel in fetched if isinstance(channel, discord.CategoryChannel)
+            }
+            text_channels = [channel for channel in fetched if isinstance(channel, discord.TextChannel)]
+        else:
+            categories = {}
+            text_channels = guild.text_channels
+        channels = [
+            {"id": str(channel.id), "name": channel.name,
+             "category": (categories.get(channel.category_id, "")
+                          if refresh else channel.category.name if channel.category else "")}
+            for channel in text_channels
+            if channel.permissions_for(member).view_channel
+        ]
+        servers.append({"id": str(guild.id), "name": guild.name, "channels": channels})
+    return servers
+
+
+def live_discovery(
+    client: discord.Client, loop: asyncio.AbstractEventLoop,
+) -> Callable[[bool], list[dict]]:
+    def discover(refresh: bool) -> list[dict]:
+        future = asyncio.run_coroutine_threadsafe(catalog_from_client(client, refresh=refresh), loop)
+        try:
+            return future.result(timeout=45)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise RuntimeError("Timed out loading Discord servers and channels.") from None
+        except (discord.DiscordException, OSError) as exc:
+            raise RuntimeError("Could not load Discord servers and channels.") from exc
+    return discover
+
+
 async def discover_channels(token: str) -> list[dict]:
     intents = discord.Intents(guilds=True)
     try:
@@ -273,23 +323,7 @@ async def discover_channels(token: str) -> list[dict]:
                 if ready not in done:
                     raise RuntimeError("Zeitüberschreitung beim Laden der Discord-Channels.")
                 ready.result()
-                servers = []
-                for guild in client.guilds:
-                    if guild.unavailable:
-                        raise RuntimeError(f"Discord-Server {guild.name} ist derzeit nicht verfügbar.")
-                    member = guild.me
-                    if member is None:
-                        if client.user is None:
-                            raise RuntimeError("Das Discord-Botkonto konnte nicht geladen werden.")
-                        member = await guild.fetch_member(client.user.id)
-                    channels = [
-                        {"id": str(channel.id), "name": channel.name,
-                         "category": channel.category.name if channel.category else ""}
-                        for channel in guild.text_channels
-                        if channel.permissions_for(member).view_channel
-                    ]
-                    servers.append({"id": str(guild.id), "name": guild.name, "channels": channels})
-                return servers
+                return await catalog_from_client(client)
             finally:
                 if not ready.done():
                     ready.cancel()
@@ -771,7 +805,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
         except RuntimeError as exc:
             self.send_json(502, {"error": str(exc)})
             return
-        self.send_json(200, {"message": "Gespeichert. Der laufende Bot übernimmt Änderungen innerhalb weniger Sekunden."})
+        self.send_json(200, {"message": "Gespeichert. Der laufende Bot übernimmt Änderungen innerhalb von 20 Sekunden."})
 
     def do_PUT(self) -> None:
         if (
@@ -933,14 +967,16 @@ class ConfigServer(ThreadingHTTPServer):
         self.auth_lock = threading.Lock()
         self.server_access = server_access
         self.catalog_lock = threading.Lock()
-        self.server_catalog: list[dict] = []
-        self.catalog_expires_at = 0.0
+        self.server_catalog: list[dict] | None = None
+        self.live_discovery: Callable[[bool], list[dict]] | None = None
         self.oauth_states: dict[str, float] = {}
         self.sessions: dict[str, tuple[str, float]] = {}
 
     def discover_servers(self, *, refresh: bool = False) -> list[dict]:
         with self.catalog_lock:
-            if not refresh and self.catalog_expires_at > time.monotonic():
+            if self.live_discovery is not None:
+                return self.live_discovery(refresh)
+            if not refresh and self.server_catalog is not None:
                 return self.server_catalog
             with self.settings_lock:
                 settings = read_settings(self.env_path)
@@ -949,7 +985,6 @@ class ConfigServer(ThreadingHTTPServer):
                 raise ValueError("Bitte DISCORD_BOT_TOKEN in der .env setzen.")
             servers = asyncio.run(discover_channels(token))
             self.server_catalog = servers
-            self.catalog_expires_at = time.monotonic() + 60
             return servers
 
 

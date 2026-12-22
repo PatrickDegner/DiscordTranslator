@@ -14,12 +14,15 @@ import unittest
 from types import SimpleNamespace
 from http.cookies import SimpleCookie
 import urllib.parse
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+
+import discord
 
 from web.config_ui import (
     ADMIN_SESSION_COOKIE, DISCORD_OAUTH_SETTINGS, ENV_PATH, HTML_PATH, I18N_PATH, LOGO_PATH,
     OAUTH_STATE_COOKIE, ConfigServer, available_languages,
-    configuration_data, discover_channels, discord_oauth_user, effective_web_settings,
+    catalog_from_client, configuration_data, discover_channels, discord_oauth_user, effective_web_settings,
+    live_discovery,
     read_settings, save_configuration, save_server_access,
 )
 from main import build_group_translation_routes, load_channel_groups, run_application
@@ -443,6 +446,67 @@ class DiscordOAuthTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_catalog_uses_cache_and_refresh_fetches_discord_channels(self) -> None:
+        visible = Mock(spec=discord.TextChannel)
+        visible.id, visible.name, visible.category_id = 10, "new", 30
+        visible.permissions_for.return_value = SimpleNamespace(view_channel=True)
+        hidden = Mock(spec=discord.TextChannel)
+        hidden.id, hidden.name, hidden.category_id = 20, "private", 30
+        hidden.permissions_for.return_value = SimpleNamespace(view_channel=False)
+        category = Mock(spec=discord.CategoryChannel)
+        category.id, category.name = 30, "Games"
+        cached = Mock(spec=discord.TextChannel)
+        cached.id, cached.name, cached.category = 40, "cached", None
+        cached.permissions_for.return_value = SimpleNamespace(view_channel=True)
+        guild = SimpleNamespace(
+            id=1, name="Server", unavailable=False, me=object(), text_channels=[cached],
+            fetch_channels=AsyncMock(return_value=[visible, hidden, category]),
+        )
+        client = SimpleNamespace(is_ready=lambda: True, guilds=[guild])
+
+        self.assertEqual(await catalog_from_client(client), [{
+            "id": "1", "name": "Server", "channels": [{"id": "40", "name": "cached", "category": ""}],
+        }])
+        guild.fetch_channels.assert_not_awaited()
+        self.assertEqual(await catalog_from_client(client, refresh=True), [{
+            "id": "1", "name": "Server", "channels": [{"id": "10", "name": "new", "category": "Games"}],
+        }])
+        guild.fetch_channels.assert_awaited_once()
+
+    async def test_live_discovery_uses_bot_loop_and_reports_not_ready(self) -> None:
+        client = SimpleNamespace(is_ready=lambda: False, guilds=[])
+        discover = live_discovery(client, asyncio.get_running_loop())
+        with self.assertRaisesRegex(RuntimeError, "not ready"):
+            await asyncio.to_thread(discover, False)
+        client.is_ready = lambda: True
+        self.assertEqual(await asyncio.to_thread(discover, False), [])
+
+    async def test_server_uses_live_bot_data_and_refetches_only_on_request(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            write_oauth_settings(env_path)
+            channel = Mock(spec=discord.TextChannel)
+            channel.id, channel.name, channel.category, channel.category_id = 10, "general", None, None
+            channel.permissions_for.return_value = SimpleNamespace(view_channel=True)
+            guild = SimpleNamespace(
+                id=1, name="Server", unavailable=False, me=object(), text_channels=[channel],
+                fetch_channels=AsyncMock(return_value=[channel]),
+            )
+            client = SimpleNamespace(is_ready=lambda: True, guilds=[guild])
+            with ConfigServer(env_path, port=0) as server, \
+                 patch("web.config_ui.discover_channels", new_callable=AsyncMock) as fallback:
+                server.live_discovery = live_discovery(client, asyncio.get_running_loop())
+                first = await asyncio.to_thread(server.discover_servers)
+                self.assertEqual(first[0]["channels"][0]["name"], "general")
+                channel.name = "renamed"
+                second = await asyncio.to_thread(server.discover_servers)
+                self.assertEqual(second[0]["channels"][0]["name"], "renamed")
+                guild.fetch_channels.assert_not_awaited()
+                refreshed = await asyncio.to_thread(server.discover_servers, refresh=True)
+                self.assertEqual(refreshed[0]["channels"][0]["name"], "renamed")
+                guild.fetch_channels.assert_awaited_once()
+                fallback.assert_not_awaited()
+
     async def test_returns_only_visible_text_channels(self) -> None:
         class FakeChannel:
             def __init__(self, channel_id: int, visible: bool) -> None:
@@ -478,6 +542,9 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
             async def wait_until_ready(self) -> None:
                 pass
+
+            def is_ready(self) -> bool:
+                return True
 
             async def close(self) -> None:
                 self.closed.set()
@@ -541,7 +608,7 @@ class ApplicationStartupTests(unittest.IsolatedAsyncioTestCase):
             write_oauth_settings(env_path)
             started = asyncio.Event()
 
-            async def bot() -> None:
+            async def bot(_server) -> None:
                 started.set()
                 await asyncio.Event().wait()
 
@@ -573,6 +640,36 @@ class ApplicationStartupTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HttpTests(unittest.TestCase):
+    def test_standalone_catalog_is_reused_until_manual_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            write_oauth_settings(env_path)
+            with ConfigServer(env_path, port=0) as server, \
+                 patch.dict(os.environ, {}, clear=True), \
+                 patch("web.config_ui.discover_channels", new_callable=AsyncMock) as discover:
+                discover.side_effect = [
+                    [{"id": "1", "name": "first", "channels": []}],
+                    [{"id": "2", "name": "second", "channels": []}],
+                ]
+                self.assertEqual(server.discover_servers()[0]["id"], "1")
+                with patch("web.config_ui.time.monotonic", return_value=time.monotonic() + 3600):
+                    self.assertEqual(server.discover_servers()[0]["id"], "1")
+                self.assertEqual(server.discover_servers(refresh=True)[0]["id"], "2")
+                self.assertEqual(server.discover_servers()[0]["id"], "2")
+                self.assertEqual(discover.await_count, 2)
+
+    def test_live_catalog_does_not_open_a_second_discord_connection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            write_oauth_settings(env_path)
+            with ConfigServer(env_path, port=0) as server, \
+                 patch("web.config_ui.discover_channels", new_callable=AsyncMock) as fallback:
+                server.live_discovery = Mock(return_value=[{"id": "1", "name": "server", "channels": []}])
+                server.discover_servers()
+                server.discover_servers(refresh=True)
+                self.assertEqual(server.live_discovery.call_args_list, [unittest.mock.call(False), unittest.mock.call(True)])
+                fallback.assert_not_awaited()
+
     def test_access_control_and_save(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             env_path = Path(directory) / ".env"
@@ -582,7 +679,6 @@ class HttpTests(unittest.TestCase):
                     "id": "1", "name": "server",
                     "channels": [{"id": "10", "name": "one"}, {"id": "20", "name": "two"}],
                 }]
-                server.catalog_expires_at = time.monotonic() + 60
                 thread = threading.Thread(target=server.serve_forever)
                 thread.start()
                 try:
@@ -879,7 +975,6 @@ class HttpTests(unittest.TestCase):
             )
             with ConfigServer(env_path, port=0) as server:
                 server.server_catalog = [{"id": "1", "name": "server", "channels": []}]
-                server.catalog_expires_at = time.monotonic() + 60
                 thread = threading.Thread(target=server.serve_forever)
                 thread.start()
                 try:
@@ -1024,7 +1119,6 @@ class ServerScopeTests(unittest.TestCase):
                 {"id": "30", "name": "c"}, {"id": "40", "name": "d"},
             ]},
         ]
-        self.server.catalog_expires_at = time.monotonic() + 60
         self.server.sessions = {
             "owner": ("456", time.monotonic() + 600),
             "helper": ("999", time.monotonic() + 600),

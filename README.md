@@ -122,7 +122,7 @@ configured URL, sign in with Discord, and:
 2. Under **Channel groups**, add a group and select at least two channels and
    their languages. Alternatively, use **Single-channel translations**.
 3. Optionally add glossary entries or pause individual channels.
-4. Select **Save settings**. A running bot picks up changes within a few seconds.
+4. Select **Save settings**. A running bot picks up changes within 20 seconds.
 
 Stop the bot with `Ctrl+C`. For standalone setup, run `python -m web.config_ui`
 instead; stop that process before starting the bot to avoid a port conflict.
@@ -156,11 +156,12 @@ Open a **message's** context menu in a server:
 
 | Discord action | Result |
 | --- | --- |
-| **Apps → Translate privately** | Privately translate the selected message. |
+| **Apps → Translate message** | Privately translate the selected message. |
 | **Apps → Translate from here** | Privately translate the selected message and up to nine newer messages that existed when invoked. |
 | `/translation-language` | Set a preferred language, or use `clear` to return to your Discord language. |
 
-The commands use your Discord interaction language unless you set an override.
+The **Translate message** menu label follows your Discord language when supported,
+falling back to English. The commands use your Discord interaction language unless you set an override.
 They work outside configured translation channels, but not in DMs. For
 **Translate from here**, you and the bot need channel and message-history access;
 empty messages count toward the limit and attachments are not translated.
