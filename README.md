@@ -17,6 +17,9 @@ Google Cloud Translation is not currently integrated.
   and servers stay independent.
 - **Local configuration UI:** Discover visible Discord channels, search a list
   of 30 common languages, and add channels with **+ Channel hinzufügen**.
+- **Multilingual website:** Switch between German, English, and Russian. The
+  selected website language is remembered in the browser and does not change
+  the configured translation languages.
 - **Per-server access:** The primary admin can grant other Discord users access
   to selected servers in the website.
 - **Conversation sync:** Forward attachments, mirror reactions, and propagate
@@ -143,7 +146,7 @@ ADMIN_WEB_PORT=8484
 Register the exact redirect URI in the Discord Developer Portal. The website
 requests only the `identify` OAuth scope. `ADMIN_WEB_OWNER_ID` can manage every
 server the bot has joined and can add or remove Discord user IDs for the
-selected server in **Website-Zugriff**. Initially each server's allowlist is
+selected server under **Einstellungen → Website-Zugriff**. Initially each server's allowlist is
 empty, so only the primary admin can sign in. Other allowed users see and edit
 only the servers for which they were explicitly approved; they cannot manage
 website access. Access is based on user IDs, not Discord roles or membership.
@@ -187,16 +190,18 @@ For initial setup, start the configuration UI on its own:
 python -m web.config_ui
 ```
 
-1. Open the admin website URL printed in the terminal and select a Discord server.
+1. Open the admin website URL printed in the terminal, choose a website language
+   if desired, and select a Discord server.
 2. The UI loads its visible text channels. Use **Discord-Channels laden** to refresh.
 3. Give the group a unique name starting with an ASCII letter; use only ASCII
    letters, numbers, and underscores.
-4. Select at least two channels and a language for each. Search by German or
-   English name or language code inside the dropdown.
+4. Select at least two channels and a language for each. Search by German,
+   English, or Russian name or language code inside the dropdown.
 5. Use **+ Channel hinzufügen** for additional channels or **Gruppe hinzufügen**
    for another independent group. All channels in a group must be on the selected
    server, and a channel can belong to only one group.
-6. Select **Einstellungen speichern**. Restart the bot after any changes.
+6. Select **Einstellungen speichern**. The running bot reloads channel groups
+   within a few seconds; no restart is needed.
 
 The UI listens on `ADMIN_WEB_HOST:ADMIN_WEB_PORT`, requires the configured
 Discord owner or an owner-approved user to sign in, and writes channel groups
@@ -215,7 +220,10 @@ When OAuth is configured, this also starts the admin website at the configured
 host and port. Leave it running to translate messages; press `Ctrl+C` to stop
 both the bot and website. If OAuth is blank, only the bot starts. Incomplete or
 invalid website settings, or a port already in use, prevent startup and report
-an error. Restart the bot after changing channel settings.
+an error. If channel settings cannot be reloaded, the bot logs the error and
+keeps its previous routes. Translations already in progress may still finish
+using the previous routes. Removing a channel stops new translations to or from
+it, but reactions and deletions for previously tracked messages can still sync.
 
 ## How translation works
 
@@ -302,7 +310,8 @@ committed.
 
 Back up `.env`, `settings.json`, `admin_web_users.json`, and the message
 database before upgrading. Existing channel groups are retained as unassigned
-groups. The owner can select a server and use **Frühere Gruppen zuordnen** to
+groups. The owner can select a server, open **Einstellungen**, and use
+**Frühere Gruppen zuordnen** to
 import a group whose channels are all visible on that server. A group spanning
 servers cannot be imported: record its channels and languages, explicitly remove
 the old group, then create separate same-server groups. Until assigned or removed, old groups still

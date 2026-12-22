@@ -27,6 +27,7 @@ WEB_ROOT = Path(__file__).resolve().parent
 ROOT = WEB_ROOT.parent
 ENV_PATH = ROOT / ".env"
 HTML_PATH = WEB_ROOT / "config_ui.html"
+I18N_PATH = WEB_ROOT / "i18n.js"
 LOGO_PATH = WEB_ROOT / "Translate.jpg"
 MAX_BODY = 64 * 1024
 ADMIN_WEB_USERS_FILENAME = "admin_web_users.json"
@@ -316,18 +317,22 @@ def save_settings(channels_path: Path, data: object) -> None:
             os.unlink(temp_name)
 
 
-def available_languages() -> list[dict[str, str]]:
-    translations = gettext.translation(
-        "iso639-3", pycountry.LOCALES_DIR, languages=["de"], fallback=True,
-    )
+def available_languages() -> list[dict]:
+    translations = {
+        locale: gettext.translation(
+            "iso639-3", pycountry.LOCALES_DIR, languages=[locale], fallback=True,
+        )
+        for locale in ("de", "ru")
+    }
     languages = []
     for code in POPULAR_LANGUAGE_CODES:
         language = pycountry.languages.get(**{"alpha_2" if len(code) == 2 else "alpha_3": code})
         if language is None:
             raise ValueError(f"Unknown language code: {code}")
-        languages.append(
-            {"code": code, "name": language.name, "localized": translations.gettext(language.name)}
-        )
+        names = {"en": language.name}
+        names.update({locale: translation.gettext(language.name)
+                      for locale, translation in translations.items()})
+        languages.append({"code": code, "name": language.name, "localized": names["de"], "names": names})
     return sorted(
         languages,
         key=lambda language: language["localized"].casefold(),
@@ -508,14 +513,29 @@ class ConfigHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
-    def send_page(self, status: int, message: str) -> None:
+    def send_page(
+        self, status: int, message: str, *, key: str, cookie: str | None = None,
+    ) -> None:
         content = (
-            "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
-            "<title>Discord Translator</title><body>"
-            f"<p>{html.escape(message)}</p><p><a href=\"/login\">Sign in with Discord</a></p>"
+            "<!doctype html><html lang=\"de\"><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            "<title data-i18n=\"authTitle\">Discord Translator</title>"
+            "<style>body{font-family:system-ui,sans-serif;background:#10131d;color:#eef0ff;"
+            "max-width:36rem;margin:4rem auto;padding:1rem}select,a{font:inherit}"
+            "a{color:#a7b7f9}select{background:#1b2030;color:inherit;padding:.5rem}</style><body>"
+            "<label for=\"ui-language\" data-i18n=\"uiLanguage\">Website-Sprache</label> "
+            "<select id=\"ui-language\" data-language-selector>"
+            "<option value=\"de\">Deutsch</option><option value=\"en\">English</option>"
+            "<option value=\"ru\">Русский</option></select>"
+            f"<p data-i18n=\"{html.escape(key, quote=True)}\">{html.escape(message)}</p>"
+            "<p><a href=\"/login\" data-i18n=\"signIn\">Sign in with Discord</a></p>"
+            "<script src=\"/i18n.js\" defer></script>"
             "</body></html>"
         ).encode("utf-8")
-        self.send_html(status, content)
+        if cookie is None:
+            self.send_html(status, content)
+        else:
+            self.send_html_with_cookie(status, content, cookie)
 
     def cookie_header(self, name: str, value: str, max_age: int) -> str:
         cookie = f"{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
@@ -553,7 +573,8 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 self.server.oauth_states[state] = now + OAUTH_STATE_TTL_SECONDS
                 state_capacity_reached = False
         if state_capacity_reached:
-            self.send_json(429, {"error": "Zu viele aktive Discord-Anmeldungen. Bitte später erneut versuchen."})
+            self.send_page(429, "Too many active Discord sign-in attempts. Please try again later.",
+                           key="tooManySignIns")
             return
         query = urllib.parse.urlencode({
             "client_id": self.server.oauth_client_id,
@@ -580,12 +601,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
             or len(issuers) != 1
             or issuers[0] != "https://discord.com"
         ):
-            self.send_html_with_cookie(
-                400,
-                b"<!doctype html><html><meta charset=\"utf-8\"><title>Invalid sign-in</title>"
-                b"<p>Invalid sign-in request.</p>",
-                clear_state_cookie,
-            )
+            self.send_page(400, "Invalid sign-in request.", key="invalidSignIn", cookie=clear_state_cookie)
             return
         state = states[0]
         now = time.monotonic()
@@ -600,20 +616,12 @@ class ConfigHandler(BaseHTTPRequestHandler):
             if state_is_valid:
                 del self.server.oauth_states[state]
         if not state_is_valid:
-            self.send_html_with_cookie(
-                400,
-                b"<!doctype html><html><meta charset=\"utf-8\"><title>Expired sign-in</title>"
-                b"<p>Sign-in request expired. Please try again.</p>",
-                clear_state_cookie,
-            )
+            self.send_page(400, "Sign-in request expired. Please try again.",
+                           key="expiredSignIn", cookie=clear_state_cookie)
             return
         if query.get("error") or len(codes) != 1 or not codes[0]:
-            self.send_html_with_cookie(
-                403,
-                b"<!doctype html><html><meta charset=\"utf-8\"><title>Sign-in cancelled</title>"
-                b"<p>Discord sign-in was cancelled or denied.</p><a href=\"/login\">Try again</a>",
-                clear_state_cookie,
-            )
+            self.send_page(403, "Discord sign-in was cancelled or denied.",
+                           key="cancelledSignIn", cookie=clear_state_cookie)
             return
         try:
             user = asyncio.run(
@@ -626,12 +634,8 @@ class ConfigHandler(BaseHTTPRequestHandler):
             )
         except RuntimeError as exc:
             logging.warning("Discord OAuth failed: %s", exc)
-            self.send_html_with_cookie(
-                502,
-                b"<!doctype html><html><meta charset=\"utf-8\"><title>Sign-in failed</title>"
-                b"<p>Discord sign-in failed. Please try again later.</p>",
-                clear_state_cookie,
-            )
+            self.send_page(502, "Discord sign-in failed. Please try again later.",
+                           key="failedSignIn", cookie=clear_state_cookie)
             return
         user_id = user["id"]
         with self.server.auth_lock:
@@ -640,12 +644,8 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 or any(user_id in users for users in self.server.server_access.values())
             )
         if not allowed:
-            self.send_html_with_cookie(
-                403,
-                b"<!doctype html><html><meta charset=\"utf-8\"><title>Access denied</title>"
-                b"<p>This Discord account is not authorized to use the admin website.</p>",
-                clear_state_cookie,
-            )
+            self.send_page(403, "This Discord account is not authorized to use the admin website.",
+                           key="deniedSignIn", cookie=clear_state_cookie)
             return
 
         session_id = secrets.token_urlsafe(32)
@@ -682,6 +682,19 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 self.begin_oauth()
         elif parsed.path == "/oauth/callback":
             self.finish_oauth(parse_qs(parsed.query, keep_blank_values=True))
+        elif parsed.path == "/i18n.js":
+            try:
+                content = I18N_PATH.read_bytes()
+            except OSError:
+                logging.exception("Could not read the admin website translations.")
+                self.send_json(500, {"error": "Website-Übersetzungen konnten nicht geladen werden."})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.security_headers()
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
         elif parsed.path in ("/logo.jpg", "/favicon.ico"):
             try:
                 content = LOGO_PATH.read_bytes()
@@ -705,7 +718,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 logging.exception("Could not read the admin website.")
                 self.send_json(500, {"error": "Website konnte nicht geladen werden."})
         elif parsed.path == "/logged-out":
-            self.send_page(200, "You have been signed out.")
+            self.send_page(200, "You have been signed out.", key="signedOut")
         elif parsed.path in ("/api/settings", "/api/languages", "/api/access-users", "/api/servers"):
             if not self.authorized():
                 self.send_json(401, {"error": "Bitte erneut mit Discord anmelden."})
@@ -854,7 +867,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
         except RuntimeError as exc:
             self.send_json(502, {"error": str(exc)})
             return
-        self.send_json(200, {"message": "Gespeichert. Starte den Bot neu, um Änderungen zu übernehmen."})
+        self.send_json(200, {"message": "Gespeichert. Der laufende Bot übernimmt Änderungen innerhalb weniger Sekunden."})
 
     def do_PUT(self) -> None:
         if (

@@ -15,7 +15,7 @@ import urllib.parse
 from unittest.mock import AsyncMock, patch
 
 from web.config_ui import (
-    ADMIN_SESSION_COOKIE, DISCORD_OAUTH_SETTINGS, ENV_PATH, HTML_PATH, LOGO_PATH,
+    ADMIN_SESSION_COOKIE, DISCORD_OAUTH_SETTINGS, ENV_PATH, HTML_PATH, I18N_PATH, LOGO_PATH,
     OAUTH_STATE_COOKIE, ConfigServer, available_languages,
     configuration_data, discover_channels, discord_oauth_user, effective_web_settings, public_settings,
     read_settings, save_admin_web_users, save_server_access, save_settings,
@@ -194,6 +194,10 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(len(languages), 30)
         self.assertEqual(languages["de"]["localized"], "Deutsch")
         self.assertEqual(languages["en"]["name"], "English")
+        self.assertEqual(languages["de"]["names"], {
+            "de": "Deutsch", "en": "German", "ru": "немецкий",
+        })
+        self.assertTrue(all(set(language["names"]) == {"de", "en", "ru"} for language in languages.values()))
         self.assertEqual(languages["yue"]["name"], "Yue Chinese")
         self.assertNotIn("eo", languages)
 
@@ -536,6 +540,22 @@ class HttpTests(unittest.TestCase):
                     self.assertEqual(response.status, 401)
                     response.read()
 
+                    conn.request("GET", "/i18n.js", headers={"Host": host})
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.getheader("Content-Type"), "text/javascript; charset=utf-8")
+                    self.assertEqual(response.read(), I18N_PATH.read_bytes())
+                    conn.request("GET", "/i18n.js", headers={"Host": "attacker.example"})
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 403)
+                    response.read()
+                    conn.request("GET", "/logged-out", headers={"Host": host})
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    logged_out = response.read().decode("utf-8")
+                    self.assertIn('data-i18n="signedOut"', logged_out)
+                    self.assertIn('src="/i18n.js"', logged_out)
+
                     for path in ("/logo.jpg", "/favicon.ico"):
                         conn.request("GET", path, headers={"Host": host})
                         response = conn.getresponse()
@@ -730,7 +750,8 @@ class HttpTests(unittest.TestCase):
                         )
                         response = conn.getresponse()
                         self.assertEqual(response.status, 400)
-                        response.read()
+                        self.assertIn('data-i18n="expiredSignIn"', response.read().decode("utf-8"))
+                        self.assertIn("Max-Age=0", response.getheader("Set-Cookie"))
                         exchange.assert_not_called()
 
                     invalid_issuer_callback = "/oauth/callback?" + urllib.parse.urlencode({
@@ -749,7 +770,7 @@ class HttpTests(unittest.TestCase):
                         )
                         response = conn.getresponse()
                         self.assertEqual(response.status, 400)
-                        response.read()
+                        self.assertIn('data-i18n="invalidSignIn"', response.read().decode("utf-8"))
                         exchange.assert_not_called()
 
                     with patch(
