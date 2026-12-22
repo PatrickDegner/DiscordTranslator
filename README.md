@@ -160,7 +160,7 @@ Open a **message's** context menu in a server:
 | **Apps → Translate from here** | Privately translate the selected message and up to nine newer messages that existed when invoked. |
 | `/translation-language` | Set a preferred language, or use `clear` to return to your Discord language. |
 
-The **Translate message** menu label follows your Discord language when supported,
+The translation menu labels follow your Discord language when supported,
 falling back to English. The commands use your Discord interaction language unless you set an override.
 They work outside configured translation channels, but not in DMs. For
 **Translate from here**, you and the bot need channel and message-history access;

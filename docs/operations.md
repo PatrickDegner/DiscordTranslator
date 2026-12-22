@@ -149,7 +149,7 @@ translation commands do not include conversation context.
   Translation can stop early if the private interaction expires.
 - The saved `/translation-language` override takes precedence over Discord's
   interaction locale. Regional variants are reduced to language codes.
-- The **Translate message** menu name follows the user's Discord language for
+- Both translation menu names follow the user's Discord language for
   supported locales and falls back to English. Translation replies remain private.
 - Commands work in servers, not DMs. Global commands are registered at bot
   startup and may take time to appear. Same-named global commands are updated;
