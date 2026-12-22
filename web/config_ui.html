@@ -459,9 +459,9 @@
       languagesRow.append(languageSelect(entry.source_language, true, "sourceLanguage"),
         languageSelect(entry.target_language, true, "targetLanguage"));
       for (const [name, key] of [["source_term", "sourceTerm"], ["target_term", "targetTerm"]]) {
-        const label = translated("label", key), field = el("input");
+        const label = el("label"), field = el("input");
         field.className = name; field.value = entry[name] || ""; field.required = true; field.maxLength = 120;
-        label.appendChild(field); termsRow.appendChild(label);
+        label.append(translated("span", key), field); termsRow.appendChild(label);
       }
       const remove = translated("button", "removeGlossary");
       remove.type = "button"; remove.className = "secondary"; remove.onclick = () => { box.remove(); updateEmptyStates(); };

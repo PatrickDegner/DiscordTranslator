@@ -1,0 +1,223 @@
+# Configuration and operations
+
+[← Back to the README](../README.md)
+
+- [Environment and dashboard setup](#environment-and-dashboard-setup)
+- [Translation behavior](#translation-behavior)
+- [Private translations](#private-translations)
+- [Retries and limits](#retries-and-limits)
+- [Troubleshooting](#troubleshooting)
+- [Data files](#data-files)
+- [Tests](#tests)
+
+## Environment and dashboard setup
+
+Copy `.env.example` to `.env`; configure the Discord token and the selected
+provider. The dashboard does not display or edit credentials, models, or the
+database path. Process environment variables take precedence over `.env`.
+
+| Variable | Purpose |
+| --- | --- |
+| `DISCORD_BOT_TOKEN` | Required Discord bot token. |
+| `TRANSLATION_PROVIDER` | `google` or `openai`; defaults to `google`. |
+| `GEMINI_API_KEY` | Google AI Studio key, required for Google. |
+| `GEMINI_MODEL` | Primary Gemini model; defaults to `gemini-helium`. |
+| `GEMINI_FALLBACK_MODEL` | Optional different Gemini model for repeated HTTP 503s. |
+| `OPENAI_API_KEY` | OpenAI API key, required for OpenAI. |
+| `OPENAI_MODEL` | OpenAI chat model; defaults to `gpt-4o-mini`. |
+| `MESSAGE_STORE_PATH` | SQLite path; defaults to `translator_state.sqlite3`. |
+| `DISCORD_OAUTH_CLIENT_ID` | Discord application ID for the dashboard. |
+| `DISCORD_OAUTH_CLIENT_SECRET` | Discord OAuth client secret. |
+| `DISCORD_OAUTH_REDIRECT_URI` | Registered callback URL ending in `/oauth/callback`. |
+| `ADMIN_WEB_OWNER_ID` | Primary admin's Discord user ID. |
+| `ADMIN_WEB_HOST` | Dashboard bind address; defaults to `127.0.0.1`. |
+| `ADMIN_WEB_PORT` | Dashboard port; defaults to `8484`. |
+
+Choose models available to your API key from the [Gemini model list](https://ai.google.dev/gemini-api/docs/models)
+or [OpenAI model list](https://platform.openai.com/docs/models). A configured
+Gemini fallback must differ from the primary model and be available to the same key.
+
+### Enable the dashboard
+
+Set all four OAuth values and register the **exact** redirect URI in the Discord
+Developer Portal. For example, for an HTTPS hostname:
+
+```dotenv
+DISCORD_OAUTH_CLIENT_ID=your-discord-application-id
+DISCORD_OAUTH_CLIENT_SECRET=your-discord-oauth-client-secret
+DISCORD_OAUTH_REDIRECT_URI=https://translator.example.com/oauth/callback
+ADMIN_WEB_OWNER_ID=your-discord-user-id
+ADMIN_WEB_HOST=127.0.0.1
+ADMIN_WEB_PORT=8484
+```
+
+The website requests only the `identify` OAuth scope. Leave all four OAuth values
+blank to disable it; incomplete or invalid settings cause startup to fail.
+The callback must use HTTPS except on `localhost`, `127.0.0.1`, or `::1`.
+
+| Access | Behavior |
+| --- | --- |
+| Primary admin | Can manage all servers the bot has joined and grant access per server. |
+| Approved users | Can manage only explicitly authorized servers; cannot manage website access. |
+| New server | Its allowlist is empty; only the primary admin can use the dashboard for it. |
+
+Access is based on Discord user IDs, not roles or membership. The **Website
+access** tab saves changes separately from channel and glossary settings.
+Sessions are in memory; restarting the website signs users out.
+
+### Expose the website safely
+
+For a Cloudflare Tunnel on the same machine, keep `ADMIN_WEB_HOST=127.0.0.1`
+and forward the public HTTPS hostname to `http://127.0.0.1:8484`. Use that
+public hostname in the registered redirect URI.
+
+If the tunnel runs on a different host or container, bind to an address it can
+reach and restrict access with a firewall. If overriding the tunnel's origin
+`Host` header, use the public HTTPS hostname.
+
+### Channel configuration
+
+- Group names start with an ASCII letter; remaining characters are ASCII letters,
+  numbers, or underscores.
+- A group needs at least two channels, all on the selected server.
+- A channel belongs to at most one group or single-channel translation.
+- Search the language picker by German, English, or Russian name, or by code.
+- The running bot reloads saved changes within a few seconds. If reload fails,
+  it logs the error and retains its previous routes.
+- Paused or removed channels stop receiving new translations, but translations
+  already in progress can finish. Existing tracked messages can still synchronize.
+
+### Glossary examples
+
+Each server can have up to 100 entries. Entries are directional, sent to the
+provider with the message, and applied by the model on a best-effort basis.
+They apply to automatic, edited, and on-demand translations.
+
+| Source | Target | Source term | Target term |
+| --- | --- | --- | --- |
+| English | German | quest | Aufgabe |
+| German | English | Gilde | guild |
+| English | German | Moonhaven | Moonhaven |
+
+The last example requests that the name remain unchanged. Examples are not
+automatically installed.
+
+## Translation behavior
+
+| Topic | Behavior |
+| --- | --- |
+| Channel groups | The provider detects the message language and translates into the group's needed languages in one request. Other channels receive the result. |
+| Local replies | If detection differs from the original channel's language, the bot replies there without mentioning the author. It skips this reply if detection is uncertain or mixed. |
+| Single-channel | The bot translates into both configured languages and replies in the other language only when detection matches one of them. |
+| Detection | Short or mixed-language messages may be detected incorrectly. |
+| Authors | Without Manage Webhooks, translations are posted as the bot. Native replies are also sent as the bot with the original author's name. |
+| Attachments | Files and GIFs are forwarded; source links preserve previews. Embed-only image URLs are forwarded if no source link or attachment exists. |
+| Replies | A native reply is used when the translated parent is tracked; otherwise a plain-text quote is included. |
+| Threads | Public threads are mirrored under active grouped channels; single-channel threads inherit parent controls. Private threads are ignored. Thread names and archive, lock, and deletion state are not synchronized. |
+| Sync | Reactions, edits, and deletions use persisted associations. Deleting any tracked message removes its group when permissions allow. In-channel translations also participate in sync. |
+
+Bot messages are ignored. Links, Discord mentions and timestamps, custom emoji,
+and backtick-formatted code are protected outside translation requests.
+Messages containing only protected content, emoji, numbers, or punctuation are
+forwarded without a translation request. The filter is heuristic: unformatted
+code and other text can still be sent to the provider.
+
+Results are cached in bounded memory until the bot stops. Invalid or incomplete
+provider results are logged and not delivered. Review your provider's privacy
+terms and pricing; retries may incur additional requests.
+
+## Private translations
+
+- **Translate privately** translates the selected message; **Translate from
+  here** includes that message and up to nine newer messages existing when the
+  command was invoked, in chronological order.
+- Only the requester sees the result. Empty messages count toward the limit;
+  attachments are not translated. Each text message can cause a separate request.
+- Requester and bot need view and history permissions for **Translate from here**.
+  Translation can stop early if the private interaction expires.
+- The saved `/translation-language` override takes precedence over Discord's
+  interaction locale. Regional variants are reduced to language codes.
+- Commands work in servers, not DMs. Global commands are registered at bot
+  startup and may take time to appear. Same-named global commands are updated;
+  other global commands are left alone.
+
+## Retries and limits
+
+| Situation | Behavior |
+| --- | --- |
+| Discord HTTP 429 | discord.py normally handles it. If one reaches the bot, the affected request retries from an in-memory queue, waiting at least 15 seconds or Discord's longer delay. |
+| Gemini HTTP 429, 500, 502, 503, 504 or network error | Up to three attempts with approximately 2- and 4-second waits plus jitter. Three consecutive primary-model 503s can trigger up to three fallback attempts. |
+| OpenAI recognized rate limits, HTTP 500, 502, 503, 504 or network error | Up to three attempts with the same backoff. Quota and billing errors are not retried. |
+| Provider `Retry-After` | A valid delay is honored; invalid delays or delays over 30 seconds fail rather than retry early. |
+| Other provider errors | Not retried. Gemini fallback is only for three consecutive 503s. |
+
+Failed translations are logged and not delivered. Each new Gemini translation
+starts with the primary model; other translations wait during Gemini retries.
+Each provider request has a 60-second timeout.
+
+Discord-rate-limited delivery to one destination does not block other destination
+channels, although edits and deletions can wait for queued deliveries. Queued
+requests are in memory and are lost on restart.
+
+## Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| Missing channel | Bot invitation and **View Channel** permission; then refresh channels. Previously saved but invisible channels remain marked. |
+| Missing Apps commands | Start the updated bot and check logs for registration errors. Open a message context menu in a server; global registration may take time. |
+| No message text | Enable **Message Content Intent** and verify channel permissions. |
+| Gemini 404 | Model ID, API version support, and availability to the key. Environment variables override `.env`. |
+| Gemini 503 | The service is unavailable. Retries and the optional fallback can still fail. |
+| Gemini 429 | The project's quota and rate limits. Provider retries differ from the Discord queue. |
+| OpenAI 401 or 404 | API key and model availability for the OpenAI project. |
+| OpenAI 429 | Logged reason, API credits, spending limits, and rate limits. ChatGPT subscriptions do not provide API credits. |
+| Voice dependency warnings | PyNaCl and davey support voice; this text bot does not require them. |
+| Dashboard startup error | Complete OAuth settings, matching callback URI, valid host/port, and port availability. |
+
+## Data files
+
+| File | Contents |
+| --- | --- |
+| `.env` | Private credentials and model settings. |
+| `settings.json` | Server-scoped channel settings and glossaries. |
+| `admin_web_server_users.json` | Per-server website access lists. |
+| `translator_state.sqlite3` | Message, reaction, thread, and user-language associations; path is configurable. |
+| `.env.example` | Template for a new `.env` file. |
+
+Restrict access to configuration and database files. Default private files are
+ignored by Git; ensure custom database paths are not committed. The database is
+not age-pruned: removing associations stops old messages from synchronizing.
+
+## Tests
+
+Run the local suite:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The dashboard language-switch regression runs in an installed Chrome, Chromium,
+or Edge browser; it is skipped when none is available.
+
+The optional live evaluation sends synthetic messages to the configured
+provider. It uses `.env`, may incur charges, and does not connect to Discord or
+read real messages. Its keyword checks are not a complete measure of translation
+quality; ambiguous short-message detection is reported without a required answer.
+
+<details>
+<summary>Run the live evaluation</summary>
+
+PowerShell:
+
+```powershell
+$env:RUN_LIVE_LLM_EVAL = "1"
+python -m unittest discover -s tests -p test_live_translation_eval.py -v
+```
+
+Linux / macOS:
+
+```bash
+RUN_LIVE_LLM_EVAL=1 python -m unittest discover -s tests -p test_live_translation_eval.py -v
+```
+
+</details>

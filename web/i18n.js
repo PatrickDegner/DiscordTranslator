@@ -2,10 +2,8 @@
   const texts = {
     title: ["Discord Translator – Einstellungen", "Discord Translator – Settings", "Discord Translator — настройки"],
     admin: ["Admin-Bereich", "Admin dashboard", "Панель администратора"],
-    settings: ["Einstellungen", "Settings", "Настройки"],
     settingsDescription: ["Website-Zugriff für den gewählten Server verwalten.", "Manage website access for the selected server.", "Управление доступом к сайту для выбранного сервера."],
     settingsNotice: ["Website-Zugriffe können nur vom Hauptadmin verwaltet werden.", "Only the primary admin can manage website access.", "Только главный администратор может управлять доступом к сайту."],
-    close: ["Schließen", "Close", "Закрыть"],
     uiLanguage: ["Website-Sprache", "Website language", "Язык сайта"],
     logout: ["Abmelden", "Sign out", "Выйти"],
     eyebrow: ["Übersetzung verwalten", "Manage translation", "Управление переводом"],
