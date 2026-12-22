@@ -48,6 +48,7 @@ TRANSLATION_SEGMENT_MARKER = "<|DT_SEGMENT|>"
 CHANNEL_SETTINGS_POLL_SECONDS = 20.0
 PROVIDER_RETRY_MAX_DELAY = 30.0
 TRANSLATE_FROM_HERE_LIMIT = 10
+TRANSLATE_FROM_HERE_NAME = "Translate from here"
 TRANSLATE_MESSAGE_NAME = "Translate message"
 TRANSLATE_MESSAGE_LOCALIZATIONS = {
     "zh-CN": "翻译消息",
@@ -66,6 +67,24 @@ TRANSLATE_MESSAGE_LOCALIZATIONS = {
     "vi": "Dịch tin nhắn",
     "it": "Traduci messaggio",
     "pl": "Przetłumacz wiadomość",
+}
+TRANSLATE_FROM_HERE_LOCALIZATIONS = {
+    "zh-CN": "从这里开始翻译",
+    "zh-TW": "從這裡開始翻譯",
+    "hi": "यहाँ से अनुवाद करें",
+    "es-ES": "Traducir desde aquí",
+    "es-419": "Traducir desde aquí",
+    "fr": "Traduire à partir d’ici",
+    "pt-BR": "Traduzir a partir daqui",
+    "ru": "Перевести отсюда",
+    "id": "Terjemahkan dari sini",
+    "de": "Ab hier übersetzen",
+    "ja": "ここから翻訳",
+    "ko": "여기부터 번역",
+    "tr": "Buradan itibaren çevir",
+    "vi": "Dịch từ đây",
+    "it": "Traduci da qui",
+    "pl": "Przetłumacz od tego miejsca",
 }
 CONTEXT_RECENT_MESSAGES = 3
 CONTEXT_MESSAGE_CHARACTERS = 500
@@ -2492,7 +2511,7 @@ def register_discord_commands(
                     chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
                 )
 
-    tree.add_command(app_commands.ContextMenu(name="Translate from here", callback=translate_from_here))
+    tree.add_command(app_commands.ContextMenu(name=TRANSLATE_FROM_HERE_NAME, callback=translate_from_here))
     return tree
 
 
@@ -2514,6 +2533,8 @@ async def sync_discord_commands(client: discord.Client, tree: app_commands.Comma
     translation_synced = False
     for command in tree.get_commands():
         payload = command.to_dict(tree)
+        if command.name == TRANSLATE_FROM_HERE_NAME and command.type == discord.AppCommandType.message:
+            payload["name_localizations"] = TRANSLATE_FROM_HERE_LOCALIZATIONS
         if command.name == TRANSLATE_MESSAGE_NAME and command.type == discord.AppCommandType.message:
             payload["name_localizations"] = TRANSLATE_MESSAGE_LOCALIZATIONS
             if legacy is not None and not existing:
