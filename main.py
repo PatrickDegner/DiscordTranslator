@@ -1429,13 +1429,13 @@ class ChannelTranslator:
             if create:
                 logger.warning(
                     "Missing Manage Webhooks permission in channel %s; "
-                    "sending translations as the bot instead.",
+                    "webhook unavailable.",
                     channel.id,
                 )
             return None
         except discord.HTTPException:
             logger.exception(
-                "Could not list webhooks in channel %s; sending as the bot.",
+                "Could not list webhooks in channel %s.",
                 channel.id,
             )
             return None
@@ -1460,14 +1460,13 @@ class ChannelTranslator:
             except discord.Forbidden:
                 logger.warning(
                     "Missing Manage Webhooks permission in channel %s; "
-                    "sending translations as the bot instead.",
+                    "webhook unavailable.",
                     channel.id,
                 )
                 return None
             except discord.HTTPException:
                 logger.exception(
-                    "Could not create a translation webhook in channel %s; "
-                    "sending as the bot.",
+                    "Could not create a translation webhook in channel %s.",
                     channel.id,
                 )
                 return None
@@ -1475,6 +1474,34 @@ class ChannelTranslator:
         if webhook is not None:
             self.webhooks[channel.id] = webhook
         return webhook
+
+    async def send_with_webhook_recovery(
+        self,
+        channel: discord.TextChannel | discord.Thread,
+        webhook: discord.Webhook | None,
+        files: list[PendingFile],
+        operation: Callable[[discord.Webhook | None, list[discord.File]], Awaitable[T]],
+    ) -> tuple[T, discord.Webhook | None]:
+        try:
+            result = await retry_with_files(files, lambda current: operation(webhook, current))
+        except discord.NotFound as exc:
+            if webhook is None or exc.code != 10015:
+                raise
+            channel_id = channel.parent_id if isinstance(channel, discord.Thread) else channel.id
+            if self.webhooks.get(channel_id) is webhook:
+                del self.webhooks[channel_id]
+            logger.warning("Webhook for channel %s no longer exists; replacing it.", channel_id)
+            webhook = await self.get_translation_webhook(channel, create=True)
+            if webhook is None:
+                logger.error("Could not replace the webhook for channel %s.", channel_id)
+                raise
+            try:
+                result = await retry_with_files(files, lambda current: operation(webhook, current))
+            except discord.NotFound as retry_exc:
+                if retry_exc.code == 10015 and self.webhooks.get(channel_id) is webhook:
+                    del self.webhooks[channel_id]
+                raise
+        return result, webhook
 
     async def send_copy(
         self,
@@ -1513,7 +1540,10 @@ class ChannelTranslator:
             content = chunks[index] if index < len(chunks) else ""
             file_batch = file_batches[index] if index < len(file_batches) else []
 
-            async def send(files_to_send: list[discord.File]) -> discord.Message:
+            async def send(
+                active_webhook: discord.Webhook | None,
+                files_to_send: list[discord.File],
+            ) -> discord.Message:
                 kwargs: dict[str, object] = {
                     "allowed_mentions": discord.AllowedMentions.none(),
                 }
@@ -1522,10 +1552,10 @@ class ChannelTranslator:
                 if reply_reference is not None and index == 0:
                     kwargs["reference"] = reply_reference
                     kwargs["mention_author"] = False
-                if webhook is not None:
+                if active_webhook is not None:
                     if isinstance(target_channel, discord.Thread):
                         kwargs["thread"] = target_channel
-                    sent = await webhook.send(
+                    sent = await active_webhook.send(
                         content=content,
                         username=author.display_name[:80],
                         avatar_url=author.display_avatar.url,
@@ -1540,7 +1570,9 @@ class ChannelTranslator:
                 return await target_channel.send(content=content, **kwargs)
 
             try:
-                sent_message = await retry_with_files(file_batch, send)
+                sent_message, webhook = await self.send_with_webhook_recovery(
+                    target_channel, webhook, file_batch, send,
+                )
             except discord.HTTPException:
                 logger.exception(
                     "Could not send translation to channel %s.",
@@ -1936,16 +1968,19 @@ class ChannelTranslator:
                             copied_message.id,
                         )
                 else:
-                    async def send_update(files_to_send: list[discord.File]) -> discord.Message:
+                    async def send_update(
+                        active_webhook: discord.Webhook | None,
+                        files_to_send: list[discord.File],
+                    ) -> discord.Message:
                         kwargs: dict[str, object] = {
                             "allowed_mentions": discord.AllowedMentions.none(),
                         }
                         if files_to_send:
                             kwargs["files"] = files_to_send
-                        if webhook is not None:
+                        if active_webhook is not None:
                             if isinstance(target_channel, discord.Thread):
                                 kwargs["thread"] = target_channel
-                            sent = await webhook.send(
+                            sent = await active_webhook.send(
                                 content=content,
                                 username=edited_message.author.display_name[:80],
                                 avatar_url=edited_message.author.display_avatar.url,
@@ -1960,7 +1995,9 @@ class ChannelTranslator:
                         return await target_channel.send(content=content, **kwargs)
 
                     try:
-                        copied_message = await retry_with_files(file_batch, send_update)
+                        copied_message, webhook = await self.send_with_webhook_recovery(
+                            target_channel, webhook, file_batch, send_update,
+                        )
                     except discord.HTTPException:
                         logger.exception(
                             "Could not send an updated copy to channel %s.",

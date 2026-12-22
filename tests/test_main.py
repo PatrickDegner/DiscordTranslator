@@ -1547,6 +1547,156 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(sent.content, "en>ru:Hello")
 
+    async def test_deleted_cached_webhook_is_replaced_and_attachment_is_retried(self) -> None:
+        translator, client, store = self.make_translator(channels=[(10, "en"), (20, "ru")])
+        target = client.channels[20]
+        attempts: list[bytes] = []
+
+        class Attachment:
+            async def to_file(self, *, use_cached: bool) -> discord.File:
+                return discord.File(io.BytesIO(b"image-data"), filename="image.gif")
+
+        class StaleWebhook(FakeWebhook):
+            async def send(self, content: str = "", **kwargs: object) -> FakeMessage:
+                attempts.append(kwargs["files"][0].fp.read())
+                raise discord.NotFound(
+                    SimpleNamespace(status=404, reason="Not Found"),
+                    {"message": "Unknown Webhook", "code": 10015},
+                )
+
+        class ReplacementWebhook(FakeWebhook):
+            async def send(self, content: str = "", **kwargs: object) -> FakeMessage:
+                attempts.append(kwargs["files"][0].fp.read())
+                return await super().send(content, **kwargs)
+
+        stale = StaleWebhook(target, name="Channel Translator")
+        replacement = ReplacementWebhook(target, name="Channel Translator")
+        translator.webhooks[target.id] = stale
+        target.create_webhook = AsyncMock(return_value=replacement)
+        source = make_source_message(client.channels[10], attachments=[Attachment()])
+
+        with self.assertLogs("discord_translator", level="WARNING"):
+            await translator.on_message(source)
+
+        self.assertEqual(attempts, [b"image-data", b"image-data"])
+        self.assertEqual(len(target.sent), 1)
+        self.assertEqual(target.sent[0].content, "en>ru:Hello")
+        self.assertIs(translator.webhooks[target.id], replacement)
+        self.assertEqual(len(store.group_for_message(source.id)[1]), 2)
+
+    async def test_other_not_found_does_not_replace_webhook(self) -> None:
+        translator, client, _ = self.make_translator(channels=[(10, "en"), (20, "ru")])
+        target = client.channels[20]
+        webhook = FakeWebhook(target, name="Channel Translator")
+        webhook.send = AsyncMock(side_effect=discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"),
+            {"message": "Unknown Channel", "code": 10003},
+        ))
+        translator.webhooks[target.id] = webhook
+        target.create_webhook = AsyncMock()
+
+        with self.assertLogs("discord_translator", level="ERROR"):
+            await translator.on_message(make_source_message(client.channels[10]))
+
+        webhook.send.assert_awaited_once()
+        target.create_webhook.assert_not_awaited()
+        self.assertIs(translator.webhooks[target.id], webhook)
+        self.assertEqual(target.sent, [])
+
+    async def test_replacement_failure_is_not_retried_and_is_not_cached(self) -> None:
+        translator, client, _ = self.make_translator(channels=[(10, "en"), (20, "ru")])
+        target = client.channels[20]
+        missing = discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"),
+            {"message": "Unknown Webhook", "code": 10015},
+        )
+        stale = FakeWebhook(target, name="Channel Translator")
+        stale.send = AsyncMock(side_effect=missing)
+        replacement = FakeWebhook(target, name="Channel Translator")
+        replacement.send = AsyncMock(side_effect=missing)
+        translator.webhooks[target.id] = stale
+        target.create_webhook = AsyncMock(return_value=replacement)
+
+        with self.assertLogs("discord_translator", level="WARNING") as logs:
+            await translator.on_message(make_source_message(client.channels[10]))
+
+        stale.send.assert_awaited_once()
+        replacement.send.assert_awaited_once()
+        self.assertNotIn(target.id, translator.webhooks)
+        self.assertTrue(any("Could not send translation" in message for message in logs.output))
+
+    async def test_recovery_failure_without_webhook_permission_is_logged(self) -> None:
+        translator, client, _ = self.make_translator(channels=[(10, "en"), (20, "ru")])
+        target = client.channels[20]
+        stale = FakeWebhook(target, name="Channel Translator")
+        stale.send = AsyncMock(side_effect=discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"),
+            {"message": "Unknown Webhook", "code": 10015},
+        ))
+        translator.webhooks[target.id] = stale
+        target.webhook_forbidden = True
+
+        with self.assertLogs("discord_translator", level="WARNING") as logs:
+            await translator.on_message(make_source_message(client.channels[10]))
+
+        self.assertNotIn(target.id, translator.webhooks)
+        self.assertEqual(target.sent, [])
+        self.assertTrue(any("Could not replace the webhook" in message for message in logs.output))
+        self.assertTrue(any("Could not send translation" in message for message in logs.output))
+
+    async def test_thread_recovery_reuses_parent_webhook_for_later_chunks(self) -> None:
+        translator, client, store = self.make_translator(channels=[(10, "en"), (20, "ru")])
+        parent = Mock(spec=discord.TextChannel)
+        parent.id = 20
+        parent.webhooks = AsyncMock(return_value=[])
+        thread = Mock(spec=discord.Thread)
+        thread.id = 2000
+        thread.parent_id = parent.id
+        thread.parent = parent
+        stale = FakeWebhook(client.channels[20], name="Channel Translator")
+        stale.send = AsyncMock(side_effect=discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"),
+            {"message": "Unknown Webhook", "code": 10015},
+        ))
+        replacement = FakeWebhook(client.channels[20], name="Channel Translator")
+        replacement.send = AsyncMock(wraps=replacement.send)
+        parent.create_webhook = AsyncMock(return_value=replacement)
+        translator.webhooks[parent.id] = stale
+        source = make_source_message(client.channels[10])
+        group_id = store.create_group(source.id, source.channel.id)
+
+        with patch.object(translator, "format_webhook_chunks", return_value=["first", "second"]):
+            with self.assertLogs("discord_translator", level="WARNING"):
+                await translator.send_copy(thread, source.author, "translated", [], group_id)
+
+        stale.send.assert_awaited_once()
+        self.assertEqual(replacement.send.await_count, 2)
+        self.assertTrue(all(call.kwargs["thread"] is thread for call in replacement.send.await_args_list))
+        self.assertIs(translator.webhooks[parent.id], replacement)
+        self.assertEqual([message.content for message in client.channels[20].sent], ["first", "second"])
+
+    async def test_deleted_webhook_is_replaced_when_edit_adds_a_copy(self) -> None:
+        translator, client, _ = self.make_translator(channels=[(10, "en"), (20, "ru")])
+        source = make_source_message(client.channels[10])
+        await translator.on_message(source)
+        target = client.channels[20]
+        stale = translator.webhooks[target.id]
+        stale.send = AsyncMock(side_effect=discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"),
+            {"message": "Unknown Webhook", "code": 10015},
+        ))
+        target.available_webhooks.clear()
+        source.content = "Edited"
+
+        with patch.object(translator, "format_webhook_chunks", return_value=["first", "second"]):
+            with self.assertLogs("discord_translator", level="WARNING"):
+                await translator.on_raw_message_edit(
+                    SimpleNamespace(message_id=source.id, channel_id=source.channel.id)
+                )
+
+        self.assertEqual([message.content for message in target.sent], ["first", "second"])
+        self.assertIsNot(translator.webhooks[target.id], stale)
+
     async def test_falls_back_to_bot_message_without_webhook_permission(self) -> None:
         translator, client, _ = self.make_translator(
             channels=[(10, "en"), (20, "ru")],
