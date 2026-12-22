@@ -6,7 +6,10 @@ from unittest.mock import Mock
 import discord
 from dotenv import load_dotenv
 
-from main import ChannelTranslator, MessageStore, configured_translator_factory, normalized_language_code
+from main import (
+    ChannelTranslator, ConversationContext, GlossaryEntry, MessageStore,
+    configured_translator_factory, normalized_language_code,
+)
 
 
 def display(text: str) -> None:
@@ -16,6 +19,60 @@ def display(text: str) -> None:
 
 @unittest.skipUnless(os.environ.get("RUN_LIVE_LLM_EVAL") == "1", "Live LLM evaluation is opt-in")
 class LiveTranslationEval(unittest.IsolatedAsyncioTestCase):
+    async def test_gaming_slang_and_conversation_context(self) -> None:
+        load_dotenv()
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        translator = ChannelTranslator(
+            Mock(spec=discord.Client), [], store,
+            translator_factory=configured_translator_factory(),
+        )
+        cases = (
+            (
+                "MMO tank and aggro",
+                "The tank pulled aggro from the boss.",
+                ConversationContext(replied_to="The healer is ready for the raid."),
+                (("tank",), ("aggro",)),
+            ),
+            (
+                "Gaming cooldown and respawn",
+                "I'll wait for my cooldown before I respawn.",
+                ConversationContext(recent_messages=("The boss defeated our team.",)),
+                (("cooldown", "abklingzeit"), ("respawn", "wiederbele", "wiedereinstieg")),
+            ),
+            (
+                "Buff and nerf",
+                "The last patch nerfed my character, but the healer got a buff.",
+                ConversationContext(recent_messages=("Let's discuss the game update.",)),
+                (("nerf", "abgeschwächt", "geschwächt"), ("buff", "verstärkt", "stärkung")),
+            ),
+            (
+                "Military tank",
+                "The tank crossed the bridge during the military parade.",
+                ConversationContext(recent_messages=("The army is holding a parade.",)),
+                (("panzer",), ("brücke",)),
+            ),
+        )
+        for label, text, context, checks in cases:
+            with self.subTest(case=label):
+                result = await translator.translate_message(text, "en", ["de"], context=context)
+                output = result.translations["de"]
+                display(f"\n{label}: {output}")
+                self.assertEqual(normalized_language_code(result.detected_language or ""), "en")
+                for alternatives in checks:
+                    self.assertTrue(
+                        any(word in output.casefold() for word in alternatives),
+                        f"{label}: expected one of {alternatives!r}, got {output!r}",
+                    )
+
+        result = await translator.translate_message(
+            "The tank completed the quest.", "en", ["de"],
+            context=ConversationContext(recent_messages=("The raid is over.",)),
+            glossary=(GlossaryEntry("en", "de", "quest", "Aufgabe"),),
+        )
+        display(f"\nGaming glossary: {result.translations['de']}")
+        self.assertIn("aufgabe", result.translations["de"].casefold())
+
     async def test_single_channel_language_pair(self) -> None:
         load_dotenv()
         store = MessageStore(":memory:")

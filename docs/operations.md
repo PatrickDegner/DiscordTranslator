@@ -110,6 +110,7 @@ automatically installed.
 | Local replies | If detection differs from the original channel's language, the bot replies there without mentioning the author. It skips this reply if detection is uncertain or mixed. |
 | Single-channel | The bot translates into both configured languages and replies in the other language only when detection matches one of them. |
 | Detection | Short or mixed-language messages may be detected incorrectly. |
+| Conversation context | Automatic translations and edits send the replied-to text and up to three recent non-bot messages from the same channel or thread as background. Each is limited to 500 characters. This is enabled automatically for configured channels. |
 | Authors | Without Manage Webhooks, translations are posted as the bot. Native replies are also sent as the bot with the original author's name. If a cached webhook is deleted, the bot replaces it and retries the failed send once; failures are logged. |
 | Attachments | Files and GIFs are forwarded; source links preserve previews. Embed-only image URLs are forwarded if no source link or attachment exists. |
 | Replies | A native reply is used when the translated parent is tracked; otherwise a plain-text quote is included. |
@@ -125,6 +126,13 @@ code and other text can still be sent to the provider.
 Results are cached in bounded memory until the bot stops. Invalid or incomplete
 provider results are logged and not delivered. Review your provider's privacy
 terms and pricing; retries may incur additional requests.
+
+Conversation context increases provider usage and may include raw text, links,
+mentions, or code from earlier messages, even when those messages were not
+themselves translated. Inform server members before enabling translation. If
+history or a replied-to message cannot be read, translation proceeds with the
+context available; permission and request errors are logged. Private
+translation commands do not include conversation context.
 
 ## Private translations
 
@@ -203,6 +211,9 @@ The optional live evaluation sends synthetic messages to the configured
 provider. It uses `.env`, may incur charges, and does not connect to Discord or
 read real messages. Its keyword checks are not a complete measure of translation
 quality; ambiguous short-message detection is reported without a required answer.
+The gaming-slang evaluation includes MMO terminology, cooldowns, buffs, a
+military use of "tank", and a glossary check. AI output is variable, so review
+failures as well as the printed translations.
 
 <details>
 <summary>Run the live evaluation</summary>
