@@ -110,7 +110,7 @@ automatically installed.
 | Local replies | If detection differs from the original channel's language, the bot replies there without mentioning the author. It skips this reply if detection is uncertain or mixed. |
 | Single-channel | The bot translates into both configured languages and replies in the other language only when detection matches one of them. |
 | Detection | Short or mixed-language messages may be detected incorrectly. |
-| Authors | Without Manage Webhooks, translations are posted as the bot. Native replies are also sent as the bot with the original author's name. |
+| Authors | Without Manage Webhooks, translations are posted as the bot. Native replies are also sent as the bot with the original author's name. If a cached webhook is deleted, the bot replaces it and retries the failed send once; failures are logged. |
 | Attachments | Files and GIFs are forwarded; source links preserve previews. Embed-only image URLs are forwarded if no source link or attachment exists. |
 | Replies | A native reply is used when the translated parent is tracked; otherwise a plain-text quote is included. |
 | Threads | Public threads are mirrored under active grouped channels; single-channel threads inherit parent controls. Private threads are ignored. Thread names and archive, lock, and deletion state are not synchronized. |
