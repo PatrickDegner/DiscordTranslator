@@ -446,21 +446,13 @@ class DiscordOAuthTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_live_catalog_uses_cache_and_refresh_fetches_discord_channels(self) -> None:
-        visible = Mock(spec=discord.TextChannel)
-        visible.id, visible.name, visible.category_id = 10, "new", 30
-        visible.permissions_for.return_value = SimpleNamespace(view_channel=True)
-        hidden = Mock(spec=discord.TextChannel)
-        hidden.id, hidden.name, hidden.category_id = 20, "private", 30
-        hidden.permissions_for.return_value = SimpleNamespace(view_channel=False)
-        category = Mock(spec=discord.CategoryChannel)
-        category.id, category.name = 30, "Games"
+    async def test_live_catalog_uses_cached_discord_channels(self) -> None:
         cached = Mock(spec=discord.TextChannel)
         cached.id, cached.name, cached.category = 40, "cached", None
         cached.permissions_for.return_value = SimpleNamespace(view_channel=True)
         guild = SimpleNamespace(
             id=1, name="Server", unavailable=False, me=object(), text_channels=[cached],
-            fetch_channels=AsyncMock(return_value=[visible, hidden, category]),
+            fetch_channels=AsyncMock(),
         )
         client = SimpleNamespace(is_ready=lambda: True, guilds=[guild])
 
@@ -468,20 +460,16 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             "id": "1", "name": "Server", "channels": [{"id": "40", "name": "cached", "category": ""}],
         }])
         guild.fetch_channels.assert_not_awaited()
-        self.assertEqual(await catalog_from_client(client, refresh=True), [{
-            "id": "1", "name": "Server", "channels": [{"id": "10", "name": "new", "category": "Games"}],
-        }])
-        guild.fetch_channels.assert_awaited_once()
 
     async def test_live_discovery_uses_bot_loop_and_reports_not_ready(self) -> None:
         client = SimpleNamespace(is_ready=lambda: False, guilds=[])
         discover = live_discovery(client, asyncio.get_running_loop())
         with self.assertRaisesRegex(RuntimeError, "not ready"):
-            await asyncio.to_thread(discover, False)
+            await asyncio.to_thread(discover)
         client.is_ready = lambda: True
-        self.assertEqual(await asyncio.to_thread(discover, False), [])
+        self.assertEqual(await asyncio.to_thread(discover), [])
 
-    async def test_server_uses_live_bot_data_and_refetches_only_on_request(self) -> None:
+    async def test_server_uses_live_bot_data_and_reconnects_only_on_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             env_path = Path(directory) / ".env"
             write_oauth_settings(env_path)
@@ -502,10 +490,16 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 second = await asyncio.to_thread(server.discover_servers)
                 self.assertEqual(second[0]["channels"][0]["name"], "renamed")
                 guild.fetch_channels.assert_not_awaited()
-                refreshed = await asyncio.to_thread(server.discover_servers, refresh=True)
-                self.assertEqual(refreshed[0]["channels"][0]["name"], "renamed")
-                guild.fetch_channels.assert_awaited_once()
-                fallback.assert_not_awaited()
+                fallback.return_value = [{
+                    "id": "1", "name": "Server",
+                    "channels": [{"id": "20", "name": "fresh", "category": ""}],
+                }]
+                with patch.dict(os.environ, {}, clear=True):
+                    refreshed = await asyncio.to_thread(server.discover_servers, refresh=True)
+                self.assertEqual(refreshed[0]["channels"][0]["name"], "fresh")
+                guild.fetch_channels.assert_not_awaited()
+                fallback.assert_awaited_once_with("bot-secret")
+                self.assertEqual((await asyncio.to_thread(server.discover_servers))[0]["channels"][0]["name"], "renamed")
 
     async def test_returns_only_visible_text_channels(self) -> None:
         class FakeChannel:
@@ -658,7 +652,7 @@ class HttpTests(unittest.TestCase):
                 self.assertEqual(server.discover_servers()[0]["id"], "2")
                 self.assertEqual(discover.await_count, 2)
 
-    def test_live_catalog_does_not_open_a_second_discord_connection(self) -> None:
+    def test_live_catalog_opens_a_second_connection_only_on_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             env_path = Path(directory) / ".env"
             write_oauth_settings(env_path)
@@ -666,9 +660,13 @@ class HttpTests(unittest.TestCase):
                  patch("web.config_ui.discover_channels", new_callable=AsyncMock) as fallback:
                 server.live_discovery = Mock(return_value=[{"id": "1", "name": "server", "channels": []}])
                 server.discover_servers()
-                server.discover_servers(refresh=True)
-                self.assertEqual(server.live_discovery.call_args_list, [unittest.mock.call(False), unittest.mock.call(True)])
+                server.discover_servers()
+                self.assertEqual(server.live_discovery.call_args_list, [unittest.mock.call(), unittest.mock.call()])
                 fallback.assert_not_awaited()
+                fallback.return_value = [{"id": "1", "name": "refreshed", "channels": []}]
+                with patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(server.discover_servers(refresh=True)[0]["name"], "refreshed")
+                fallback.assert_awaited_once_with("bot-secret")
 
     def test_access_control_and_save(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1145,6 +1143,20 @@ class ServerScopeTests(unittest.TestCase):
             return response.status, json.loads(response.read())
         finally:
             conn.close()
+
+    def test_manual_refresh_uses_fresh_connection_for_authorized_server(self) -> None:
+        self.server.live_discovery = Mock(return_value=self.server.server_catalog)
+        fresh = [
+            {"id": "1", "name": "First", "channels": [{"id": "11", "name": "fresh"}]},
+            {"id": "2", "name": "Second", "channels": []},
+        ]
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("web.config_ui.discover_channels", new_callable=AsyncMock, return_value=fresh) as discover:
+            status, data = self.request("POST", "/api/channels", "helper", "1", {"refresh": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["servers"], [fresh[0]])
+        discover.assert_awaited_once_with("bot-secret")
+        self.server.live_discovery.assert_called_once_with()
 
     def test_isolation_and_per_server_revocation(self) -> None:
         code, result = self.request("GET", "/api/servers", "helper")

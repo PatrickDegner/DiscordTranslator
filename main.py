@@ -2529,7 +2529,7 @@ async def sync_discord_commands(client: discord.Client, tree: app_commands.Comma
 
 
 class DiscoveryServer(Protocol):
-    live_discovery: Callable[[bool], list[dict]] | None
+    live_discovery: Callable[[], list[dict]] | None
 
 
 async def run_bot(discovery_server: DiscoveryServer | None = None) -> None:
@@ -2709,7 +2709,7 @@ async def run_application() -> None:
     except (OSError, ValueError) as exc:
         raise ValueError(f"Could not start admin website: {exc}") from exc
 
-    def bot_not_ready(_refresh: bool) -> list[dict]:
+    def bot_not_ready() -> list[dict]:
         raise RuntimeError("Discord bot is not ready; please try again.")
 
     server.live_discovery = bot_not_ready
