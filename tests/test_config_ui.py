@@ -17,8 +17,8 @@ from unittest.mock import AsyncMock, patch
 from web.config_ui import (
     ADMIN_SESSION_COOKIE, DISCORD_OAUTH_SETTINGS, ENV_PATH, HTML_PATH, I18N_PATH, LOGO_PATH,
     OAUTH_STATE_COOKIE, ConfigServer, available_languages,
-    configuration_data, discover_channels, discord_oauth_user, effective_web_settings, public_settings,
-    read_settings, save_admin_web_users, save_server_access, save_settings,
+    configuration_data, discover_channels, discord_oauth_user, effective_web_settings,
+    read_settings, save_configuration, save_server_access,
 )
 from main import build_group_translation_routes, load_channel_groups, run_application
 
@@ -75,21 +75,17 @@ class ConfigTests(unittest.TestCase):
                 encoding="utf-8",
             )
             before = path.read_bytes()
-            data = example_settings()
-            data.update({"token": "replacement", "model": "replacement"})
-            save_settings(channels_path, data)
-            data["groups"][0]["channels"][1]["language"] = "ru"
-            save_settings(channels_path, data)
+            data = {"servers": {"1": example_settings()["groups"]}}
+            save_configuration(channels_path, data)
+            data["servers"]["1"][0]["channels"][1]["language"] = "ru"
+            save_configuration(channels_path, data)
             saved = read_settings(path)
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(saved["DISCORD_BOT_TOKEN"], "bot-secret")
             self.assertEqual(saved["GEMINI_API_KEY"], "api-secret")
             self.assertNotIn("replacement", channels_path.read_text(encoding="utf-8"))
-            self.assertNotIn("CHAT_CHANNEL_A_ID", saved)
-            self.assertNotIn("TRANSLATION_GROUPS", saved)
-            with patch.dict(os.environ, {"CHANNEL_A_ID": "999"}, clear=True):
-                self.assertEqual(load_channel_groups(channels_path), {"chat": [(10, "en"), (20, "ru")]})
-            public = json.dumps(public_settings(saved, channels_path))
+            self.assertEqual(load_channel_groups(channels_path), {"@1/chat": [(10, "en"), (20, "ru")]})
+            public = json.dumps(configuration_data(channels_path))
             self.assertNotIn("bot-secret", public)
             self.assertNotIn("api-secret", public)
 
@@ -97,27 +93,27 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ".env"
             channels_path = path.with_name("settings.json")
-            data = example_settings()
-            save_settings(channels_path, data)
+            data = {"servers": {"1": example_settings()["groups"]}}
+            save_configuration(channels_path, data)
             channels_before = channels_path.read_bytes()
-            data["groups"][0]["channels"][1]["id"] = "10"
+            data["servers"]["1"][0]["channels"][1]["id"] = "10"
             with self.assertRaises(ValueError):
-                save_settings(channels_path, data)
+                save_configuration(channels_path, data)
             self.assertFalse(path.exists())
             self.assertEqual(channels_path.read_bytes(), channels_before)
 
     def test_multiple_channels_roundtrip_and_create_all_routes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
-            data = example_settings()
-            data["groups"][0]["channels"].extend([
+            data = {"servers": {"1": example_settings()["groups"]}}
+            data["servers"]["1"][0]["channels"].extend([
                 {"id": "30", "language": "fr"},
                 {"id": "40", "language": "es"},
                 {"id": "50", "language": "it"},
             ])
-            save_settings(path, data)
+            save_configuration(path, data)
             groups = load_channel_groups(path)
-            self.assertEqual(groups["chat"], [
+            self.assertEqual(groups["@1/chat"], [
                 (10, "en"), (20, "de"), (30, "fr"), (40, "es"), (50, "it"),
             ])
             routes = build_group_translation_routes(groups)
@@ -127,67 +123,39 @@ class ConfigTests(unittest.TestCase):
                 {(source, target) for source in (10, 20, 30, 40, 50)
                  for target in (10, 20, 30, 40, 50) if source != target},
             )
-            self.assertEqual(public_settings({}, path)["groups"], data["groups"])
+            self.assertEqual(configuration_data(path), data)
 
     def test_additional_channels_reject_partial_or_duplicate_values(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
-            data = example_settings()
-            data["groups"][0]["channels"].append({"id": "30", "language": ""})
+            data = {"servers": {"1": example_settings()["groups"]}}
+            groups = data["servers"]["1"]
+            groups[0]["channels"].append({"id": "30", "language": ""})
             with self.assertRaises(ValueError):
-                save_settings(path, data)
-            data["groups"][0]["channels"][-1] = {"id": "20", "language": "fr"}
+                save_configuration(path, data)
+            groups[0]["channels"][-1] = {"id": "20", "language": "fr"}
             with self.assertRaises(ValueError):
-                save_settings(path, data)
-            data["groups"][0]["channels"][-1] = {"id": "30", "language": "fr"}
-            data["groups"].append({"name": "other", "channels": [
+                save_configuration(path, data)
+            groups[0]["channels"][-1] = {"id": "30", "language": "fr"}
+            groups.append({"name": "other", "channels": [
                 {"id": "30", "language": "fr"}, {"id": "40", "language": "es"},
             ]})
             with self.assertRaisesRegex(ValueError, "only one translation group"):
-                save_settings(path, data)
+                save_configuration(path, data)
             self.assertFalse(path.exists())
 
-    def test_existing_unprefixed_group_is_loaded(self) -> None:
-        settings = {"CHANNEL_A_ID": "10", "CHANNEL_A_LANGUAGE": "en",
-                    "CHANNEL_B_ID": "20", "CHANNEL_B_LANGUAGE": "de"}
+    def test_missing_settings_start_empty(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
-            self.assertEqual(public_settings(settings, path)["groups"][0]["channels"][0]["id"], "10")
-            with patch.dict(os.environ, settings, clear=True):
-                self.assertEqual(load_channel_groups(path), {"default": [(10, "en"), (20, "de")]})
+            self.assertEqual(configuration_data(path), {"servers": {}})
+            self.assertEqual(load_channel_groups(path), {})
 
-    def test_legacy_process_environment_is_preserved_for_migration(self) -> None:
-        settings = {"CHANNEL_A_ID": "10", "CHANNEL_A_LANGUAGE": "en",
-                    "CHANNEL_B_ID": "20", "CHANNEL_B_LANGUAGE": "de"}
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "settings.json"
-            with patch.dict(os.environ, settings, clear=True):
-                data = configuration_data({}, path)
-        self.assertEqual(data["groups"][0]["channels"][:2], [
-            {"id": "10", "language": "en"}, {"id": "20", "language": "de"},
-        ])
-
-    def test_invalid_saved_file_does_not_fall_back_to_env(self) -> None:
+    def test_invalid_saved_file_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
             path.write_text("{", encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_channel_groups(path)
-
-    def test_saving_migrated_channels_keeps_legacy_values_inactive(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / ".env"
-            channels_path = path.with_name("settings.json")
-            path.write_text(
-                "CHANNEL_A_ID=10\nCHANNEL_A_LANGUAGE=en\n"
-                "CHANNEL_B_ID=20\nCHANNEL_B_LANGUAGE=de\n",
-                encoding="utf-8",
-            )
-            data = example_settings()
-            save_settings(channels_path, data)
-            settings = read_settings(path)
-            self.assertEqual(settings["CHANNEL_A_ID"], "10")
-            self.assertEqual(public_settings(settings, channels_path)["groups"][0]["name"], "chat")
 
     def test_language_list_includes_names_and_codes(self) -> None:
         languages = {language["code"]: language for language in available_languages()}
@@ -204,10 +172,10 @@ class ConfigTests(unittest.TestCase):
     def test_existing_language_outside_list_remains_configured(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
-            data = example_settings()
-            data["groups"][0]["channels"][0]["language"] = "eo"
-            save_settings(path, data)
-            self.assertEqual(public_settings({}, path)["groups"][0]["channels"][0]["language"], "eo")
+            data = {"servers": {"1": example_settings()["groups"]}}
+            data["servers"]["1"][0]["channels"][0]["language"] = "eo"
+            save_configuration(path, data)
+            self.assertEqual(configuration_data(path)["servers"]["1"][0]["channels"][0]["language"], "eo")
 
     def test_admin_website_requires_complete_oauth_settings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -948,8 +916,9 @@ class ServerScopeTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.env_path = Path(directory.name) / ".env"
         write_oauth_settings(self.env_path)
-        save_settings(self.env_path.with_name("settings.json"), example_settings())
-        save_admin_web_users(self.env_path.with_name("admin_web_users.json"), {"888": "Legacy"})
+        save_configuration(self.env_path.with_name("settings.json"), {
+            "servers": {"1": example_settings()["groups"]},
+        })
         save_server_access(
             self.env_path.with_name("admin_web_server_users.json"), {"1": {"999": "Helper"}},
         )
@@ -967,7 +936,7 @@ class ServerScopeTests(unittest.TestCase):
         self.server.sessions = {
             "owner": ("456", time.monotonic() + 600),
             "helper": ("999", time.monotonic() + 600),
-            "legacy": ("888", time.monotonic() + 600),
+            "unapproved": ("888", time.monotonic() + 600),
         }
         thread = threading.Thread(target=self.server.serve_forever)
         thread.start()
@@ -991,13 +960,11 @@ class ServerScopeTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_isolation_migration_and_per_server_revocation(self) -> None:
-        legacy_path = self.env_path.with_name("admin_web_users.json")
-        legacy_before = legacy_path.read_bytes()
+    def test_isolation_and_per_server_revocation(self) -> None:
         code, result = self.request("GET", "/api/servers", "helper")
         self.assertEqual(code, 200)
         self.assertEqual([server["id"] for server in result["servers"]], ["1"])
-        self.assertEqual(self.request("GET", "/api/servers", "legacy")[0], 401)
+        self.assertEqual(self.request("GET", "/api/servers", "unapproved")[0], 401)
         self.assertEqual(self.request("GET", "/api/settings", "helper", "2")[0], 403)
         self.assertEqual(self.request("GET", "/api/settings", "owner", "3")[0], 403)
         self.assertEqual(self.request("GET", "/api/access-users", "helper", "1")[0], 403)
@@ -1008,17 +975,11 @@ class ServerScopeTests(unittest.TestCase):
         settings_path = self.env_path.with_name("settings.json")
         before = settings_path.read_bytes()
         self.assertEqual(self.request("POST", "/api/settings", "helper", "1", mixed)[0], 400)
-        self.assertEqual(self.request("POST", "/api/legacy", "owner", "2", {
-            "name": "chat", "action": "import",
-        })[0], 400)
         self.assertEqual(settings_path.read_bytes(), before)
-        self.assertEqual(self.request("POST", "/api/legacy", "owner", "1", {
-            "name": "chat", "action": "import",
-        })[0], 200)
         code, result = self.request("GET", "/api/settings", "helper", "1")
         self.assertEqual(code, 200)
         self.assertEqual(result["groups"], example_settings()["groups"])
-        self.assertEqual(result["legacy_groups"], [])
+        self.assertNotIn("legacy_groups", result)
 
         second = {"groups": [{"name": "chat", "channels": [
             {"id": "30", "language": "en"}, {"id": "40", "language": "fr"},
@@ -1036,7 +997,51 @@ class ServerScopeTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/settings", "helper", "2")[1]["groups"], second["groups"])
         self.assertEqual(self.request("PUT", "/api/access-users", "owner", "2", {"users": []})[0], 200)
         self.assertEqual(self.request("GET", "/api/servers", "helper")[0], 401)
-        self.assertEqual(legacy_path.read_bytes(), legacy_before)
+        self.assertEqual(self.request("POST", "/api/legacy", "owner", "1", {})[0], 404)
+
+    def test_single_channels_are_scoped_validated_and_preserved_for_old_clients(self) -> None:
+        settings_path = self.env_path.with_name("settings.json")
+        first = {"groups": [], "single_channels": [{"id": "10", "languages": ["en", "de"]}]}
+        before = settings_path.read_bytes()
+        overlapping = {**first, "groups": example_settings()["groups"]}
+        self.assertEqual(self.request("POST", "/api/settings", "helper", "1", overlapping)[0], 400)
+        self.assertEqual(settings_path.read_bytes(), before)
+        self.assertEqual(self.request("POST", "/api/settings", "helper", "1", first)[0], 200)
+        second = {"groups": [], "single_channels": [{"id": "30", "languages": ["fr", "ru"]}]}
+        self.assertEqual(self.request("POST", "/api/settings", "owner", "2", second)[0], 200)
+        self.assertEqual(self.request("GET", "/api/settings", "helper", "1")[1]["single_channels"],
+                         first["single_channels"])
+        self.assertEqual(self.request("GET", "/api/settings", "helper", "2")[0], 403)
+        self.assertEqual(self.request("POST", "/api/settings", "helper", "1", {"groups": []})[0], 200)
+        self.assertEqual(self.request("GET", "/api/settings", "owner", "2")[1]["single_channels"],
+                         second["single_channels"])
+        self.assertEqual(self.request("GET", "/api/settings", "helper", "1")[1]["single_channels"],
+                         first["single_channels"])
+
+        invalid = [
+            [{"id": "30", "languages": ["en", "de"]}],
+            [{"id": "10", "languages": ["en", "English"]}],
+            [{"id": "10", "languages": ["en"]}],
+            [{"id": "0", "languages": ["en", "de"]}],
+            [{"id": "10", "languages": ["en", "de"]}, {"id": "010", "languages": ["fr", "de"]}],
+        ]
+        before = settings_path.read_bytes()
+        for entries in invalid:
+            with self.subTest(entries=entries):
+                self.assertEqual(self.request("POST", "/api/settings", "helper", "1", {
+                    "groups": [], "single_channels": entries,
+                })[0], 400)
+                self.assertEqual(settings_path.read_bytes(), before)
+        overlapping = {"groups": [{"name": "chat", "channels": [
+            {"id": "10", "language": "en"}, {"id": "20", "language": "de"},
+        ]}]}
+        self.assertEqual(self.request("POST", "/api/settings", "helper", "1", overlapping)[0], 400)
+        self.assertEqual(settings_path.read_bytes(), before)
+        self.assertEqual(self.request("POST", "/api/settings", "helper", "1", {
+            "groups": [], "single_channels": [],
+        })[0], 200)
+        self.assertEqual(self.request("GET", "/api/settings", "owner", "2")[1]["single_channels"],
+                         second["single_channels"])
 
 
 if __name__ == "__main__":

@@ -129,6 +129,18 @@ class TranslationRoute:
 
 
 @dataclass(frozen=True)
+class SingleChannel:
+    guild_id: int
+    languages: tuple[str, str]
+
+
+@dataclass(frozen=True)
+class ChannelSettings:
+    groups: dict[str, list[tuple[int, str]]]
+    single_channels: dict[int, SingleChannel]
+
+
+@dataclass(frozen=True)
 class MessageCopy:
     message_id: int
     channel_id: int
@@ -595,51 +607,9 @@ def required_channel_id(name: str, settings: Mapping[str, str] = os.environ) -> 
     return channel_id
 
 
-def configured_channels() -> list[tuple[int, str]]:
-    return configured_channels_for_prefix("")
-
-
-def configured_channels_for_prefix(
-    prefix: str, settings: Mapping[str, str] = os.environ,
-) -> list[tuple[int, str]]:
-    channels: list[tuple[int, str]] = []
-    for suffix in ("A", "B", "C"):
-        id_name = f"{prefix}CHANNEL_{suffix}_ID"
-        language_name = f"{prefix}CHANNEL_{suffix}_LANGUAGE"
-        id_value = settings.get(id_name, "").strip()
-        language = settings.get(language_name, "").strip()
-        if not id_value and not language:
-            if suffix in ("A", "B"):
-                raise ValueError(f"{id_name} and {language_name} must be set.")
-            continue
-        if not id_value or not language:
-            raise ValueError(f"{id_name} and {language_name} must both be set.")
-        channels.append((required_channel_id(id_name, settings), language))
-
-    _validate_unique_channel_ids(channels)
-    return channels
-
-
-def configured_channel_groups(
-    settings: Mapping[str, str] = os.environ,
-) -> dict[str, list[tuple[int, str]]]:
-    group_names_value = settings.get("TRANSLATION_GROUPS", "").strip()
-    if not group_names_value:
-        return {"default": configured_channels_for_prefix("", settings)}
-
-    group_names = [name.strip() for name in group_names_value.split(",")]
-    _validate_group_names(group_names)
-    groups = {
-        name: configured_channels_for_prefix(f"{name.upper()}_", settings)
-        for name in group_names
-    }
-    _validate_group_channel_ids(groups)
-    return groups
-
-
 def _validate_group_names(group_names: list[str]) -> None:
     if any(not name for name in group_names):
-        raise ValueError("TRANSLATION_GROUPS must be a comma-separated list of names.")
+        raise ValueError("Ungültiger Gruppenname.")
     if any(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name) is None for name in group_names):
         raise ValueError(
             "Translation group names must start with a letter and contain only "
@@ -647,7 +617,7 @@ def _validate_group_names(group_names: list[str]) -> None:
         )
     normalized_names = [name.casefold() for name in group_names]
     if len(normalized_names) != len(set(normalized_names)):
-        raise ValueError("TRANSLATION_GROUPS must not contain duplicate names.")
+        raise ValueError("Group names must be unique.")
 
 
 def _validate_group_channel_ids(groups: dict[str, list[tuple[int, str]]]) -> None:
@@ -697,10 +667,9 @@ def channel_groups_from_ui(groups: object) -> dict[str, list[tuple[int, str]]]:
 def channel_groups_from_data(data: object) -> dict[str, list[tuple[int, str]]]:
     if not isinstance(data, dict):
         raise ValueError("Ungültige Channel-Konfiguration.")
-    legacy = data.get("groups")
-    if not isinstance(legacy, list):
+    if data.get("groups", []) != []:
         raise ValueError("Ungültige Channel-Konfiguration.")
-    groups = channel_groups_from_ui(legacy) if legacy else {}
+    groups: dict[str, list[tuple[int, str]]] = {}
     servers = data.get("servers", {})
     if not isinstance(servers, dict):
         raise ValueError("Ungültige Server-Konfiguration.")
@@ -720,14 +689,86 @@ def channel_groups_from_data(data: object) -> dict[str, list[tuple[int, str]]]:
     return groups
 
 
-def load_channel_groups(path: Path = CHANNEL_SETTINGS_PATH) -> dict[str, list[tuple[int, str]]]:
+def single_channels_from_ui(channels: object) -> dict[int, tuple[str, str]]:
+    if not isinstance(channels, list):
+        raise ValueError("Ungültige Einzelübersetzungen.")
+    parsed: dict[int, tuple[str, str]] = {}
+    for channel in channels:
+        if not isinstance(channel, dict):
+            raise ValueError("Ungültige Einzelübersetzung.")
+        channel_id = channel.get("id")
+        languages = channel.get("languages")
+        if (
+            not isinstance(channel_id, str)
+            or not channel_id.isascii()
+            or not channel_id.isdecimal()
+            or len(channel_id) > 20
+            or int(channel_id) <= 0
+            or not isinstance(languages, list)
+            or len(languages) != 2
+            or any(not isinstance(language, str) or not language.strip()
+                   or "\n" in language or "\r" in language for language in languages)
+        ):
+            raise ValueError("Wähle einen Channel und zwei verschiedene Sprachen.")
+        first, second = (language.strip() for language in languages)
+        if normalized_language_code(first) == normalized_language_code(second):
+            raise ValueError("Wähle zwei verschiedene Sprachen für die Einzelübersetzung.")
+        identifier = int(channel_id)
+        if identifier in parsed:
+            raise ValueError("Jeder Channel darf nur einmal für Einzelübersetzungen verwendet werden.")
+        parsed[identifier] = (first, second)
+    return parsed
+
+
+def channel_settings_from_data(data: object) -> ChannelSettings:
+    groups = channel_groups_from_data(data)
+    if not isinstance(data, dict):
+        raise ValueError("Ungültige Channel-Konfiguration.")
+    single_servers = data.get("single_channels", {})
+    if not isinstance(single_servers, dict):
+        raise ValueError("Ungültige Einzelübersetzungen.")
+    single_channels: dict[int, SingleChannel] = {}
+    used = {channel_id for channels in groups.values() for channel_id, _ in channels}
+    for server_id, entries in single_servers.items():
+        if (
+            not isinstance(server_id, str) or not server_id.isascii() or not server_id.isdecimal()
+            or len(server_id) > 20 or int(server_id) <= 0 or str(int(server_id)) != server_id
+        ):
+            raise ValueError("Ungültige Server-Konfiguration.")
+        for channel_id, languages in single_channels_from_ui(entries).items():
+            if channel_id in used:
+                raise ValueError("Ein Channel kann nur in einer Gruppe oder Einzelübersetzung verwendet werden.")
+            used.add(channel_id)
+            single_channels[channel_id] = SingleChannel(int(server_id), languages)
+    return ChannelSettings(groups, single_channels)
+
+
+def load_channel_settings(path: Path = CHANNEL_SETTINGS_PATH) -> ChannelSettings:
     if not path.exists():
-        return configured_channel_groups()
+        return ChannelSettings({}, {})
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError(f"Ungültige Channel-Konfiguration in {path}.") from exc
-    return channel_groups_from_data(data)
+    return channel_settings_from_data(data)
+
+
+def load_channel_groups(path: Path = CHANNEL_SETTINGS_PATH) -> dict[str, list[tuple[int, str]]]:
+    return load_channel_settings(path).groups
+
+
+def single_channels_for_available_guilds(
+    client: discord.Client, channels: dict[int, SingleChannel],
+) -> dict[int, tuple[str, str]]:
+    available = {}
+    for channel_id, config in channels.items():
+        channel = client.get_channel(channel_id)
+        guild = getattr(channel, "guild", None)
+        if guild is None or guild.unavailable or guild.id != config.guild_id:
+            logger.warning("Skipping unavailable or incorrectly assigned channel %s.", channel_id)
+            continue
+        available[channel_id] = config.languages
+    return available
 
 
 def routes_for_available_guilds(
@@ -736,21 +777,16 @@ def routes_for_available_guilds(
 ) -> list[TranslationRoute]:
     routes = []
     for name, channels in groups.items():
-        expected_guild = int(name[1:].split("/", 1)[0]) if name.startswith("@") else None
-        by_guild: dict[int, list[tuple[int, str]]] = {}
+        expected_guild = int(name[1:].split("/", 1)[0])
+        available = []
         for channel_id, language in channels:
             channel = client.get_channel(channel_id)
             guild = getattr(channel, "guild", None)
-            if guild is None or guild.unavailable or (
-                expected_guild is not None and guild.id != expected_guild
-            ):
+            if guild is None or guild.unavailable or guild.id != expected_guild:
                 logger.warning("Skipping unavailable or incorrectly assigned channel %s.", channel_id)
                 continue
-            by_guild.setdefault(guild.id, []).append((channel_id, language))
-        if len(by_guild) > 1:
-            logger.warning("Translation group '%s' spans servers; cross-server routes are disabled.", name)
-        for guild_channels in by_guild.values():
-            routes.extend(build_translation_routes(guild_channels))
+            available.append((channel_id, language))
+        routes.extend(build_translation_routes(available))
     return routes
 
 
@@ -919,6 +955,7 @@ class ChannelTranslator:
         self.routes: dict[int, list[TranslationRoute]] = {}
         for route in routes:
             self.routes.setdefault(route.source_channel_id, []).append(route)
+        self.single_channels: dict[int, tuple[str, str]] = {}
         self.store = store
         self.translator_factory = translator_factory
         self.translation_lock = asyncio.Lock()
@@ -1291,7 +1328,8 @@ class ChannelTranslator:
         if self.closing:
             return
         source_routes = self.routes.get(message.channel.id)
-        if message.author.bot or source_routes is None:
+        single_languages = self.single_channels.get(message.channel.id)
+        if message.author.bot or (source_routes is None and single_languages is None):
             return
 
         content = message.content.strip()
@@ -1302,6 +1340,22 @@ class ChannelTranslator:
         pending = asyncio.Event()
         self.pending_origins[message.id] = pending
         try:
+            if single_languages is not None:
+                try:
+                    translated = await self.translate_message(
+                        content, single_languages[0],
+                        sorted(normalized_language_code(language) for language in single_languages),
+                    )
+                except RuntimeError:
+                    logger.exception("Translation failed for message %s.", message.id)
+                    self.store.forget_group(group_id)
+                    return
+                local_text = self.single_channel_translation(content, single_languages, translated)
+                if local_text:
+                    await self.send_local_translation(message, group_id, local_text)
+                return
+
+            assert source_routes is not None
             source_language = source_routes[0].source_language
             source_key = normalized_language_code(source_language)
             languages = sorted(
@@ -1355,6 +1409,23 @@ class ChannelTranslator:
             pending.set()
             self.pending_origins.pop(message.id, None)
 
+    @staticmethod
+    def single_channel_translation(
+        content: str, languages: tuple[str, str], translated: TranslatedMessage,
+    ) -> str:
+        detected = (
+            normalized_language_code(translated.detected_language)
+            if translated.detected_language else None
+        )
+        first, second = (normalized_language_code(language) for language in languages)
+        if detected == first:
+            text = translated.translations[second]
+        elif detected == second:
+            text = translated.translations[first]
+        else:
+            return ""
+        return text if text != content else ""
+
     async def fetch_channel_message(
         self,
         channel_id: int,
@@ -1404,7 +1475,8 @@ class ChannelTranslator:
             return
         group = self.store.group_for_message(payload.message_id)
         source_routes = self.routes.get(payload.channel_id)
-        if group is None or source_routes is None:
+        single_languages = self.single_channels.get(payload.channel_id)
+        if group is None or (source_routes is None and single_languages is None):
             return
 
         fetched = await self.fetch_channel_message(payload.channel_id, payload.message_id)
@@ -1415,10 +1487,12 @@ class ChannelTranslator:
             return
 
         group_id, copies = group
-        source_language = source_routes[0].source_language
+        source_language = single_languages[0] if single_languages is not None else source_routes[0].source_language
         source_key = normalized_language_code(source_language)
-        languages = sorted(
-            {normalized_language_code(route.target_language) for route in source_routes} | {source_key}
+        languages = (
+            sorted(normalized_language_code(language) for language in single_languages)
+            if single_languages is not None
+            else sorted({normalized_language_code(route.target_language) for route in source_routes} | {source_key})
         )
         try:
             translated_message = await self.translate_message(
@@ -1427,7 +1501,7 @@ class ChannelTranslator:
         except RuntimeError:
             logger.exception("Translation failed for edited message %s.", edited_message.id)
             return
-        for target_route in source_routes:
+        for target_route in source_routes or []:
             targets = [
                 copy
                 for copy in copies
@@ -1541,11 +1615,15 @@ class ChannelTranslator:
             copy for copy in copies if copy.channel_id == payload.channel_id and not copy.is_origin
         ]
         local_text = (
-            translated_message.translations[source_key]
-            if translated_message.detected_language
-            and normalized_language_code(translated_message.detected_language) != source_key
-            and translated_message.translations[source_key] != edited_message.content.strip()
-            else ""
+            self.single_channel_translation(edited_message.content.strip(), single_languages, translated_message)
+            if single_languages is not None
+            else (
+                translated_message.translations[source_key]
+                if translated_message.detected_language
+                and normalized_language_code(translated_message.detected_language) != source_key
+                and translated_message.translations[source_key] != edited_message.content.strip()
+                else ""
+            )
         )
         chunks = split_message(f"🌐 {local_text}") if local_text else []
         async with self.channel_queues.setdefault(payload.channel_id, asyncio.Lock()):
@@ -1693,8 +1771,8 @@ async def run_bot() -> None:
         raise ValueError("DISCORD_BOT_TOKEN must be set in the .env file.")
 
     translator_factory = configured_translator_factory()
-    channel_groups = load_channel_groups(CHANNEL_SETTINGS_PATH)
-    routes = build_group_translation_routes(channel_groups)
+    channel_settings = load_channel_settings(CHANNEL_SETTINGS_PATH)
+    routes = build_group_translation_routes(channel_settings.groups)
     translator_factory(source="en", target="de")
 
     intents = discord.Intents.default()
@@ -1712,15 +1790,15 @@ async def run_bot() -> None:
     settings_watcher: asyncio.Task[None] | None = None
 
     def refresh_routes(*, force: bool = False) -> None:
-        nonlocal channel_groups, settings_file_seen, settings_error
+        nonlocal channel_settings, settings_file_seen, settings_error
         try:
             if CHANNEL_SETTINGS_PATH.exists():
                 settings_file_seen = True
-                updated_groups = load_channel_groups(CHANNEL_SETTINGS_PATH)
+                updated_settings = load_channel_settings(CHANNEL_SETTINGS_PATH)
             elif settings_file_seen:
                 raise FileNotFoundError(f"Channel settings file not found: {CHANNEL_SETTINGS_PATH}")
             else:
-                updated_groups = channel_groups
+                updated_settings = channel_settings
         except (OSError, ValueError) as exc:
             error = str(exc)
             if error != settings_error:
@@ -1728,19 +1806,24 @@ async def run_bot() -> None:
                 settings_error = error
             if not force:
                 return
-            updated_groups = channel_groups
+            updated_settings = channel_settings
         else:
             settings_error = None
-        if not force and updated_groups == channel_groups:
+        if not force and updated_settings == channel_settings:
             return
-        safe_routes = routes_for_available_guilds(client, updated_groups)
+        safe_routes = routes_for_available_guilds(client, updated_settings.groups)
+        single_channels = single_channels_for_available_guilds(client, updated_settings.single_channels)
         new_routes: dict[int, list[TranslationRoute]] = {}
         for route in safe_routes:
             new_routes.setdefault(route.source_channel_id, []).append(route)
             translator.channel_queues.setdefault(route.target_channel_id, asyncio.Lock())
         translator.routes = new_routes
-        channel_groups = updated_groups
-        logger.info("%d verified same-server translation routes active.", len(safe_routes))
+        translator.single_channels = single_channels
+        channel_settings = updated_settings
+        logger.info(
+            "%d verified same-server translation routes and %d single-channel translators active.",
+            len(safe_routes), len(single_channels),
+        )
 
     async def watch_channel_settings() -> None:
         while True:

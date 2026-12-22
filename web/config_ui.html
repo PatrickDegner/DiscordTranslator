@@ -101,6 +101,12 @@
       <div id="groups"></div>
       <button type="button" class="secondary" id="add-group" data-i18n="addGroup" disabled>Gruppe hinzufügen</button>
     </section>
+    <section class="panel">
+      <h2 data-i18n="singleChannels">Einzelne Channel-Übersetzungen</h2>
+      <p data-i18n="singleHelp">Übersetze in einem Channel zwischen zwei Sprachen. Dieser Channel darf keiner Gruppe angehören.</p>
+      <div id="single-channels"></div>
+      <button type="button" class="secondary" id="add-single" data-i18n="addSingle" disabled>Einzelübersetzung hinzufügen</button>
+    </section>
     <div class="save-bar">
       <button type="submit" id="save" data-i18n="saveSettings" disabled>Einstellungen speichern</button>
       <p id="status" role="status" aria-live="polite"></p>
@@ -110,16 +116,10 @@
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <div class="dialog-heading">
       <div><h2 id="settings-title" data-i18n="settings">Einstellungen</h2>
-        <p data-i18n="settingsDescription">Website-Zugriff und frühere Gruppen für den gewählten Server verwalten.</p></div>
+        <p data-i18n="settingsDescription">Website-Zugriff für den gewählten Server verwalten.</p></div>
       <button type="button" class="secondary" id="close-settings" data-i18n="close">Schließen</button>
     </div>
-    <p id="settings-notice" data-i18n="settingsNotice">Website-Zugriffe und frühere Gruppen können nur vom Hauptadmin verwaltet werden.</p>
-  <section class="panel" id="legacy-panel" hidden>
-    <h2 data-i18n="legacyTitle">Frühere Gruppen zuordnen</h2>
-    <p data-i18n="legacyHelp">Diese Gruppen sind noch keinem Server zugeordnet. Importiere eine Gruppe in den gewählten Server oder entferne sie ausdrücklich. Alle Channels einer importierten Gruppe müssen auf diesem Server sichtbar sein.</p>
-    <div id="legacy-groups"></div>
-    <p id="legacy-status" role="status" aria-live="polite"></p>
-  </section>
+    <p id="settings-notice" data-i18n="settingsNotice">Website-Zugriffe können nur vom Hauptadmin verwaltet werden.</p>
   <section class="panel" id="access-user-panel" hidden>
     <h2 data-i18n="accessTitle">Website-Zugriff</h2>
     <p data-i18n="accessHelp">Nur der Hauptadmin kann Benutzer für den gewählten Server freischalten. Diese Benutzer können nur die Server verwalten, für die sie ausdrücklich freigeschaltet wurden.</p>
@@ -143,13 +143,11 @@
     const i18n = window.translatorI18n;
     const t = i18n.t;
     const groups = document.querySelector("#groups");
+    const singleChannels = document.querySelector("#single-channels");
     const status = document.querySelector("#status");
     const channelStatus = document.querySelector("#channel-status");
     const serverSelector = document.querySelector("#server-selector");
     const serverStatus = document.querySelector("#server-status");
-    const legacyPanel = document.querySelector("#legacy-panel");
-    const legacyGroups = document.querySelector("#legacy-groups");
-    const legacyStatus = document.querySelector("#legacy-status");
     const accessUserPanel = document.querySelector("#access-user-panel");
     const accessUserForm = document.querySelector("#access-user-form");
     const accessUserIdInput = document.querySelector("#access-user-id");
@@ -176,7 +174,7 @@
     settingsForm.addEventListener("input", markSettingsDirty);
     settingsForm.addEventListener("change", markSettingsDirty);
     settingsForm.addEventListener("click", event => {
-      if (event.target.closest("#add-group, .remove-channel, .language-option") ||
+      if (event.target.closest("#add-group, #add-single, .remove-channel, .language-option") ||
           (event.target.closest("fieldset button") && !event.target.closest(".language-toggle"))) {
         markSettingsDirty();
       }
@@ -224,8 +222,8 @@
       updateChannelOptions(select, value || "");
       caption.appendChild(select); wrapper.appendChild(caption); return wrapper;
     }
-    function languageSelect(value, required) {
-      const wrapper = el("div"), caption = translated("label", "language");
+    function languageSelect(value, required, labelKey = "language") {
+      const wrapper = el("div"), caption = translated("label", labelKey);
       const box = el("div"), search = el("input"), hidden = el("input"), toggle = el("button", "▾");
       const panel = el("div"), list = el("div"), count = el("small");
       wrapper.className = "language-picker"; box.className = "language-box";
@@ -372,6 +370,19 @@
       remove.type = "button"; remove.className = "secondary"; remove.onclick = () => box.remove();
       box.append(channelList, add, remove); groups.appendChild(box);
     }
+    function addSingleChannel(channel = {id: "", languages: []}) {
+      const box = el("fieldset"), row = el("div");
+      row.className = "row";
+      const remove = translated("button", "removeSingle");
+      remove.type = "button"; remove.className = "secondary"; remove.onclick = () => box.remove();
+      box.append(translated("legend", "singleChannel"), channelSelect("singleChannel", channel.id, true));
+      row.append(
+        languageSelect(channel.languages[0], true, "firstLanguage"),
+        languageSelect(channel.languages[1], true, "secondLanguage"),
+        remove
+      );
+      box.appendChild(row); singleChannels.appendChild(box);
+    }
     async function request(path = "/api/settings", options = {}) {
       const headers = new Headers(options.headers || {});
       headers.set("Content-Type", "application/json");
@@ -393,39 +404,6 @@
         throw error;
       }
       return result;
-    }
-    function renderLegacyGroups(items) {
-      legacyGroups.replaceChildren();
-      legacyPanel.hidden = !items.length;
-      for (const group of items) {
-        const row = el("div");
-        const label = el("p", `${group.name}: ${group.channels.filter(channel => channel.id).map(channel => `${channel.id} (${channel.language})`).join(", ")}`);
-        const importButton = translated("button", "importLegacy");
-        importButton.type = "button"; importButton.className = "secondary";
-        const deleteButton = translated("button", "deleteLegacy");
-        deleteButton.type = "button"; deleteButton.className = "secondary";
-        async function changeLegacy(action) {
-          const prompt = action === "delete" ? t("confirmDeleteLegacy", {name: group.name}) : t("confirmImportLegacy");
-          if (!confirm(prompt + (settingsDirty ? t("unsavedSuffix") : ""))) return;
-          importButton.disabled = true; deleteButton.disabled = true;
-          serverSelector.disabled = true;
-          try {
-            await request("/api/legacy", {
-              method: "POST", body: JSON.stringify({name: group.name, action})
-            });
-            await loadServer();
-            i18n.message(legacyStatus, "changesSaved"); legacyStatus.className = "success";
-          } catch (error) {
-            showError(legacyStatus, error);
-            importButton.disabled = false; deleteButton.disabled = false;
-          } finally {
-            serverSelector.disabled = false;
-          }
-        }
-        importButton.onclick = () => changeLegacy("import");
-        deleteButton.onclick = () => changeLegacy("delete");
-        row.append(label, importButton, deleteButton); legacyGroups.appendChild(row);
-      }
     }
     function renderAccessUsers() {
       accessUserList.replaceChildren();
@@ -508,7 +486,7 @@
       try {
         const data = await request("/api/channels", {method: "POST", body: JSON.stringify({refresh})});
         servers = data.servers; channelsLoaded = true;
-        groups.querySelectorAll(".channel-id").forEach(select => updateChannelOptions(select, select.value));
+        settingsForm.querySelectorAll(".channel-id").forEach(select => updateChannelOptions(select, select.value));
         const count = servers.reduce((total, server) => total + server.channels.length, 0);
         i18n.message(channelStatus, count ? "channelsLoaded" : "noChannels", {count});
         channelStatus.className = count ? "success" : "error";
@@ -517,6 +495,7 @@
     }
     document.querySelector("#load-channels").onclick = () => loadChannels(true);
     document.querySelector("#add-group").onclick = () => addGroup();
+    document.querySelector("#add-single").onclick = () => addSingleChannel();
     document.querySelector("#form").onsubmit = async event => {
       event.preventDefault();
       i18n.message(status, "saving"); status.className = "";
@@ -531,6 +510,10 @@
             id: row.querySelector(".channel-id").value,
             language: row.querySelector(".language").value
           }))
+        })),
+        single_channels: [...singleChannels.children].map(box => ({
+          id: box.querySelector(".channel-id").value,
+          languages: [...box.querySelectorAll(".language")].map(field => field.value)
         }))
       };
       try {
@@ -543,20 +526,22 @@
     async function loadServer() {
       serverSelector.disabled = true;
       document.querySelector("#add-group").disabled = true;
+      document.querySelector("#add-single").disabled = true;
       document.querySelector("#save").disabled = true;
       document.querySelector("#load-channels").disabled = true;
-      groups.replaceChildren(); servers = []; channelsLoaded = false;
-      accessUserPanel.hidden = true; legacyPanel.hidden = true;
+      groups.replaceChildren(); singleChannels.replaceChildren(); servers = []; channelsLoaded = false;
+      accessUserPanel.hidden = true;
       accessUserIdInput.value = ""; accessUserNameInput.value = "";
-      [status, channelStatus, legacyStatus, accessUserStatus].forEach(i18n.clear);
-      [status, channelStatus, legacyStatus, accessUserStatus].forEach(node => { node.className = ""; });
+      [status, channelStatus, accessUserStatus].forEach(i18n.clear);
+      [status, channelStatus, accessUserStatus].forEach(node => { node.className = ""; });
       i18n.message(settingsNotice, "settingsNotice"); settingsNotice.className = ""; settingsNotice.hidden = false;
       settingsDirty = false; settingsRevision = 0;
       try {
         const data = await request();
         data.groups.forEach(addGroup);
-        renderLegacyGroups(data.legacy_groups);
+        data.single_channels.forEach(addSingleChannel);
         document.querySelector("#add-group").disabled = false;
+        document.querySelector("#add-single").disabled = false;
         document.querySelector("#save").disabled = false;
         await Promise.all([loadAccessUsers(), loadChannels()]);
       } catch (error) {
@@ -590,8 +575,8 @@
       await loadServer();
     }).catch(error => { showError(serverStatus, error); });
     document.addEventListener("translator-language-change", () => {
-      groups.querySelectorAll(".channel-id").forEach(select => updateChannelOptions(select, select.value));
-      groups.querySelectorAll(".language-picker").forEach(picker => picker.updateLocale());
+      settingsForm.querySelectorAll(".channel-id").forEach(select => updateChannelOptions(select, select.value));
+      settingsForm.querySelectorAll(".language-picker").forEach(picker => picker.updateLocale());
     });
   </script>
 </body>

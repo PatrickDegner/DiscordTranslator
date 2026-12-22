@@ -15,6 +15,8 @@ Google Cloud Translation is not currently integrated.
 - **Channel groups:** Connect two or more channels on the same Discord server;
   messages are translated to every other channel in the group. Separate groups
   and servers stay independent.
+- **Single-channel translation:** Translate in both directions between two
+  languages in one channel, independently of channel groups.
 - **Local configuration UI:** Discover visible Discord channels, search a list
   of 30 common languages, and add channels with **+ Channel hinzufügen**.
 - **Multilingual website:** Switch between German, English, and Russian. The
@@ -200,11 +202,14 @@ python -m web.config_ui
 5. Use **+ Channel hinzufügen** for additional channels or **Gruppe hinzufügen**
    for another independent group. All channels in a group must be on the selected
    server, and a channel can belong to only one group.
-6. Select **Einstellungen speichern**. The running bot reloads channel groups
-   within a few seconds; no restart is needed.
+6. To translate within one channel instead, select **Einzelübersetzung hinzufügen**,
+   then choose the channel and two distinct languages. It cannot also belong
+   to a group or another single-channel translation.
+7. Select **Einstellungen speichern**. The running bot reloads both kinds of
+   channel settings within a few seconds; no restart is needed.
 
 The UI listens on `ADMIN_WEB_HOST:ADMIN_WEB_PORT`, requires the configured
-Discord owner or an owner-approved user to sign in, and writes channel groups
+Discord owner or an owner-approved user to sign in, and writes channel settings
 to `settings.json`. Stop the standalone UI with `Ctrl+C` before starting the bot,
 so both processes do not try to use the same port.
 
@@ -234,6 +239,13 @@ on the same server. If the detected language differs from the original channel,
 the bot also replies there with a translation, without mentioning the author.
 The original message is not changed. For uncertain or mixed-language detection,
 the bot skips the in-channel reply but still translates to the other channels.
+
+For a single-channel translation, the provider detects the message language
+and translates into both configured languages in one request. If the detected
+language is one of the pair, the bot replies in the other language without
+mentioning the author or duplicating attachments. It does not reply if detection
+is uncertain or identifies a different language. Detection may be unreliable
+for short or mixed-language messages.
 
 The bot ignores messages from bots. It forwards uploaded attachments and GIFs,
 preserves source links for Discord previews, and forwards an embed-only image
@@ -297,43 +309,19 @@ requests are in memory and are lost when the bot stops or restarts.
 | Voice dependency warnings | PyNaCl and davey are for voice support; this text bot does not require voice. |
 | Bot does not see message text | Enable **Message Content Intent** and verify channel permissions. |
 
-## Files and existing configurations
+## Files
 
 | File | Contents |
 | --- | --- |
 | `.env` | Private credentials and model settings. |
-| `settings.json` | Channel groups saved by the UI. |
+| `settings.json` | Server-scoped channel settings saved by the UI. |
 | `admin_web_server_users.json` | Per-server Discord user IDs allowed by the primary admin. |
-| `admin_web_users.json` | Previous global allowlist, retained for manual migration but no longer used for access. |
 | `translator_state.sqlite3` | Message and reaction associations; the path can be changed with `MESSAGE_STORE_PATH`. |
 | `.env.example` | Template for a new `.env` file. |
 
 Restrict access to configuration and database files. The default private files
 are ignored by Git; if you use a custom database path, ensure it is not
 committed.
-
-### Migrating an existing installation
-
-Back up `.env`, `settings.json`, `admin_web_users.json`, and the message
-database before upgrading. Existing channel groups are retained as unassigned
-groups. The owner can select a server, open **Einstellungen**, and use
-**Frühere Gruppen zuordnen** to
-import a group whose channels are all visible on that server. A group spanning
-servers cannot be imported: record its channels and languages, explicitly remove
-the old group, then create separate same-server groups. Until assigned or removed, old groups still
-produce routes within each server, but never between servers.
-
-Existing global website users are **not** automatically granted access to any
-server. The owner must add them separately for each server; the old
-`admin_web_users.json` is left untouched for reference. Existing message
-associations spanning servers are retained but are not synchronized, including
-edits, reactions, and deletions. Associations whose channels cannot currently
-be verified are also skipped.
-
-Existing channel settings in `.env` remain usable until the first UI save.
-The UI loads them for migration; after saving, `settings.json` takes precedence.
-The old channel variables are left unchanged and can be removed manually.
-Previously saved languages outside the current dropdown remain configured.
 
 ## Tests
 
@@ -343,10 +331,11 @@ With the virtual environment activated, run:
 python -m unittest discover -s tests -v
 ```
 
-An optional live evaluation sends five synthetic messages to the configured
-translation provider and checks language detection, translations, and preserved
-tokens. It uses the same `.env` provider settings as the bot and may incur API
-charges. It does not connect to Discord or read real messages. Translation
+An optional live evaluation sends synthetic messages to the configured
+translation provider and checks language detection, translations, preserved
+tokens, and both directions of single-channel translation. It uses the same
+`.env` provider settings as the bot and may incur API charges. It does not
+connect to Discord or read real messages. Translation
 checks use a few keywords and are not a complete measure of translation quality;
 the detected language for the ambiguous short message is reported without
 requiring a particular answer.
