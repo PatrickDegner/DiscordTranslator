@@ -19,6 +19,7 @@ from main import (
     ChannelTranslator,
     MessageStore,
     TranslationClient,
+    TranslationBatch,
     TranslationRoute,
     build_group_translation_routes,
     build_translation_routes,
@@ -412,11 +413,31 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(store.close)
 
         routes = build_translation_routes(channels or [(10, "en"), (20, "ru"), (30, "de")])
+        factory = translator_factory or DirectionalTranslator
+
+        def batch_factory(*, source: str, target: str):
+            instance = factory(source=source, target=target)
+            if hasattr(instance, "translate_many"):
+                return instance
+
+            class TestBatchAdapter:
+                def translate_many(self, segments, targets):
+                    return TranslationBatch(source, {
+                        language: [
+                            segment if language == source else
+                            factory(source=source, target=language).translate(segment)
+                            for segment in segments
+                        ]
+                        for language in targets
+                    })
+
+            return TestBatchAdapter()
+
         translator = ChannelTranslator(
             fake_client,
             routes,
             store,
-            translator_factory=translator_factory or DirectionalTranslator,
+            translator_factory=batch_factory,
         )
         return translator, fake_client, store
 
@@ -460,6 +481,172 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         group = store.group_for_message(source.id)
         self.assertIsNotNone(group)
         self.assertEqual(len(group[1]), 3)
+
+    async def test_one_openai_request_translates_all_channels_and_replies_locally(self) -> None:
+        class Attachment:
+            filename = "image.png"
+
+            async def to_file(self, *, use_cached: bool) -> discord.File:
+                return discord.File(io.BytesIO(b"image"), filename=self.filename)
+
+        fake_client = FakeClient()
+        fake_client.channels[40] = FakeChannel(40)
+        translator, client, store = self.make_translator(
+            client=fake_client,
+            channels=[(10, "en"), (20, "de"), (30, "ru"), (40, "ru")],
+            translator_factory=lambda *, source, target: OpenAITranslator(
+                source=source, target=target, api_key="secret", model="test-model",
+            ),
+        )
+        original = "Hallo <@123> https://example.test `code` Welt"
+        result = {
+            "detected_language": "de",
+            "translations": {"de": ["Hallo", "Welt"], "en": ["Hello", "world"], "ru": ["Привет", "мир"]},
+        }
+        response = json.dumps({"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps(result, ensure_ascii=False),
+        }}]}).encode()
+        source = make_source_message(client.channels[10], content=original, attachments=[Attachment()])
+        with patch("main.urllib.request.urlopen", return_value=io.BytesIO(response)) as urlopen:
+            await translator.on_message(source)
+
+        self.assertEqual(urlopen.call_count, 1)
+        body = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(body["response_format"], {"type": "json_object"})
+        self.assertEqual(json.loads(body["messages"][1]["content"]), {
+            "segments": ["Hallo", "Welt"], "target_languages": ["de", "en", "ru"],
+        })
+        self.assertEqual(client.channels[20].sent[0].content, original)
+        for channel in (30, 40):
+            self.assertEqual(
+                client.channels[channel].sent[0].content,
+                "Привет <@123> https://example.test `code` мир",
+            )
+        local = client.channels[10].sent[0]
+        self.assertEqual(local.content, "🌐 Hello <@123> https://example.test `code` world")
+        self.assertIs(local.send_kwargs["reference"], source)
+        self.assertFalse(local.send_kwargs["mention_author"])
+        self.assertNotIn("files", local.send_kwargs)
+        self.assertEqual(client.channels[20].sent[0].send_kwargs["files"][0].filename, "image.png")
+        self.assertEqual(len(store.group_for_message(source.id)[1]), 5)
+
+    async def test_local_reply_tracks_edits_and_is_removed_when_no_longer_needed(self) -> None:
+        calls = []
+
+        class ChangingLanguageTranslator:
+            def __init__(self, **kwargs):
+                pass
+
+            def translate_many(self, segments, targets):
+                text = segments[0]
+                calls.append(text)
+                detected = "en" if text == "Hello" else "de"
+                return TranslationBatch(detected, {
+                    language: [text if language == detected else f"{language}:{text}"]
+                    for language in targets
+                })
+
+        translator, client, store = self.make_translator(
+            channels=[(10, "en"), (20, "de")],
+            translator_factory=ChangingLanguageTranslator,
+        )
+        source = make_source_message(client.channels[10], content="Hello")
+        await translator.on_message(source)
+        self.assertEqual(client.channels[10].sent, [])
+
+        payload = SimpleNamespace(message_id=source.id, channel_id=source.channel.id)
+        source.content = "Hallo"
+        await translator.on_raw_message_edit(payload)
+        local = client.channels[10].sent[0]
+        self.assertEqual(local.content, "🌐 en:Hallo")
+        self.assertIs(local.send_kwargs["reference"], source)
+        self.assertEqual(client.channels[20].sent[0].content, "Hallo")
+
+        source.content = "Guten Tag"
+        await translator.on_raw_message_edit(payload)
+        self.assertEqual(local.content, "🌐 en:Guten Tag")
+        self.assertEqual(len(client.channels[10].sent), 1)
+
+        source.content = "Hello"
+        await translator.on_raw_message_edit(payload)
+        self.assertTrue(local.deleted)
+        self.assertIsNone(store.group_for_message(local.id))
+        self.assertIsNotNone(store.group_for_message(source.id))
+        source.content = "Hallo"
+        await translator.on_raw_message_edit(payload)
+        new_local = client.channels[10].sent[1]
+        await translator.on_raw_message_delete(SimpleNamespace(message_id=source.id))
+        self.assertTrue(new_local.deleted)
+        self.assertTrue(client.channels[20].sent[0].deleted)
+        self.assertIsNone(store.group_for_message(source.id))
+        self.assertEqual(calls, ["Hello", "Hallo", "Guten Tag"])
+
+    async def test_uncertain_language_does_not_create_local_reply(self) -> None:
+        class UncertainTranslator:
+            def __init__(self, **kwargs):
+                pass
+
+            def translate_many(self, segments, targets):
+                return TranslationBatch(None, {language: [f"{language}:{segments[0]}"] for language in targets})
+
+        translator, client, _ = self.make_translator(
+            channels=[(10, "en"), (20, "de")], translator_factory=UncertainTranslator,
+        )
+        await translator.on_message(make_source_message(client.channels[10], content="ok"))
+        self.assertEqual(client.channels[10].sent, [])
+        self.assertEqual(client.channels[20].sent[0].content, "de:ok")
+
+    async def test_does_not_reply_when_detected_language_differs_but_text_is_unchanged(self) -> None:
+        class SameTextTranslator:
+            def __init__(self, **kwargs):
+                pass
+
+            def translate_many(self, segments, targets):
+                return TranslationBatch("de", {language: list(segments) for language in targets})
+
+        translator, client, _ = self.make_translator(
+            channels=[(10, "en"), (20, "de")], translator_factory=SameTextTranslator,
+        )
+        await translator.on_message(make_source_message(client.channels[10], content="OK"))
+        self.assertEqual(client.channels[10].sent, [])
+        self.assertEqual(client.channels[20].sent[0].content, "OK")
+
+    async def test_language_codes_and_names_are_compared_as_equivalent(self) -> None:
+        requested = []
+
+        class AliasTranslator:
+            def __init__(self, **kwargs):
+                pass
+
+            def translate_many(self, segments, targets):
+                requested.append(targets)
+                return TranslationBatch("eng", {language: [f"{language}:{segments[0]}"] for language in targets})
+
+        translator, client, _ = self.make_translator(
+            channels=[(10, "English"), (20, "de"), (30, "en")], translator_factory=AliasTranslator,
+        )
+        await translator.on_message(make_source_message(client.channels[10], content="Hello"))
+        self.assertEqual(client.channels[10].sent, [])
+        self.assertEqual(client.channels[20].sent[0].content, "de:Hello")
+        self.assertEqual(client.channels[30].sent[0].content, "Hello")
+        self.assertEqual(requested, [["de", "en"]])
+
+    async def test_invalid_batch_response_logs_failure_without_sending_copies(self) -> None:
+        translator, client, store = self.make_translator(
+            channels=[(10, "en"), (20, "de")],
+            translator_factory=lambda *, source, target: OpenAITranslator(
+                source=source, target=target, api_key="secret", model="test-model",
+            ),
+        )
+        source = make_source_message(client.channels[10])
+        body = json.dumps({"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps({"detected_language": "en", "translations": {}}),
+        }}]}).encode()
+        with patch("main.urllib.request.urlopen", return_value=io.BytesIO(body)), \
+             self.assertLogs("discord_translator", level="ERROR"):
+            await translator.on_message(source)
+        self.assertEqual(client.channels[10].sent + client.channels[20].sent, [])
+        self.assertIsNone(store.group_for_message(source.id))
 
     async def test_reuses_cached_translation_for_same_language_and_text(self) -> None:
         translations: list[tuple[str, str, str]] = []
@@ -868,7 +1055,9 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_gemini_503_retry_sends_only_one_copy(self) -> None:
         from urllib.error import HTTPError
 
-        body = b'{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Hallo"}]}}]}'
+        body = json.dumps({"candidates": [{"finishReason": "STOP", "content": {"parts": [{
+            "text": json.dumps({"detected_language": "en", "translations": {"de": ["Hallo"], "en": ["Hello"]}}),
+        }]}}]}).encode()
         translator, client, _ = self.make_translator(
             channels=[(10, "en"), (20, "de")],
             translator_factory=lambda *, source, target: GeminiTranslator(
@@ -885,7 +1074,9 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_fallback_translation_is_sent_to_destination(self) -> None:
         from urllib.error import HTTPError
 
-        body = b'{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Hallo"}]}}]}'
+        body = json.dumps({"candidates": [{"finishReason": "STOP", "content": {"parts": [{
+            "text": json.dumps({"detected_language": "en", "translations": {"de": ["Hallo"], "en": ["Hello"]}}),
+        }]}}]}).encode()
         translator, client, _ = self.make_translator(
             channels=[(10, "en"), (20, "de")],
             translator_factory=lambda *, source, target: GeminiTranslator(
@@ -900,13 +1091,8 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([message.content for message in client.channels[20].sent], ["Hallo"])
 
     async def test_same_language_route_passes_text_through(self) -> None:
-        class UnexpectedTranslator:
-            def __init__(self, **kwargs: str) -> None:
-                self.fail("Same-language routes should not invoke the translator.")
-
         translator, client, _ = self.make_translator(
             channels=[(10, "en"), (20, "en")],
-            translator_factory=UnexpectedTranslator,
         )
         source = make_source_message(client.channels[10], content="Hello")
 
@@ -1191,6 +1377,15 @@ class DirectionalTranslator:
     def translate(self, text: str) -> str:
         return f"{self.source}>{self.target}:{text}"
 
+    def translate_many(self, segments: list[str], targets: list[str]) -> TranslationBatch:
+        return TranslationBatch(self.source, {
+            target: [
+                segment if target == self.source else f"{self.source}>{target}:{segment}"
+                for segment in segments
+            ]
+            for target in targets
+        })
+
 
 class DiscordRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_retries_rate_limits_using_minimum_and_server_delay(self) -> None:
@@ -1212,6 +1407,58 @@ class DiscordRetryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(discord.Forbidden):
                 await retry_discord_request(operation)
         sleep.assert_not_awaited()
+
+
+class BatchTranslationTests(unittest.TestCase):
+    def test_both_providers_request_one_structured_batch(self) -> None:
+        translated = json.dumps({
+            "detected_language": "de", "translations": {"en": ["Hello"], "ru": ["Привет"]},
+        }, ensure_ascii=False)
+        providers = (
+            (
+                GeminiTranslator(source="en", target="en", api_key="secret", model="test-model"),
+                {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": translated}]}}]},
+            ),
+            (
+                OpenAITranslator(source="en", target="en", api_key="secret", model="test-model"),
+                {"choices": [{"finish_reason": "stop", "message": {"content": translated}}]},
+            ),
+        )
+        for translator, response in providers:
+            with self.subTest(provider=type(translator).__name__), \
+                 patch("main.urllib.request.urlopen", return_value=io.BytesIO(
+                     json.dumps(response, ensure_ascii=False).encode()
+                 )) as urlopen:
+                result = translator.translate_many(["Hallo"], ["en", "ru"])
+                self.assertEqual(result.detected_language, "de")
+                self.assertEqual(result.translations, {"en": ["Hello"], "ru": ["Привет"]})
+                self.assertEqual(urlopen.call_count, 1)
+                body = json.loads(urlopen.call_args.args[0].data)
+                if isinstance(translator, GeminiTranslator):
+                    self.assertEqual(body["generationConfig"]["responseMimeType"], "application/json")
+                    payload = body["contents"][0]["parts"][0]["text"]
+                else:
+                    self.assertEqual(body["response_format"]["type"], "json_object")
+                    payload = body["messages"][1]["content"]
+                self.assertEqual(json.loads(payload), {
+                    "segments": ["Hallo"], "target_languages": ["en", "ru"],
+                })
+
+    def test_incomplete_or_invalid_batch_is_rejected(self) -> None:
+        translator = OpenAITranslator(source="en", target="en", api_key="secret", model="test-model")
+        results = (
+            "not JSON",
+            json.dumps({"translations": {"en": ["Hello"]}}),
+            json.dumps({"detected_language": "unknown", "translations": {"en": ["Hello"]}}),
+            json.dumps({"detected_language": "de", "translations": {}}),
+            json.dumps({"detected_language": "de", "translations": {"en": []}}),
+            json.dumps({"detected_language": "de", "translations": {"en": [""]}}),
+        )
+        for result in results:
+            body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": result}}]}).encode()
+            with self.subTest(result=result), patch("main.urllib.request.urlopen", return_value=io.BytesIO(body)):
+                with self.assertRaises(RuntimeError):
+                    translator.translate_many(["Hallo"], ["en"])
 
 
 class GeminiTranslatorTests(unittest.TestCase):
