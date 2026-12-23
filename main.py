@@ -251,6 +251,8 @@ def parse_translation_batch(text: str, segments: list[str], targets: list[str]) 
 
 def normalized_language_code(language: str) -> str:
     value = language.strip().casefold()
+    if value == "greek":
+        return "el"
     entry = (
         pycountry.languages.get(alpha_2=value) if len(value) == 2
         else pycountry.languages.get(alpha_3=value) if len(value) == 3
