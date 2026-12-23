@@ -156,7 +156,7 @@ Open a **message's** context menu in a server:
 
 | Discord action | Result |
 | --- | --- |
-| **Apps → Translate message** | Privately translate the selected message. |
+| **Apps → Translate message** | Privately translate the selected message. If `OPENAI_IMAGE_MODEL` is configured, attached PNG, JPEG, or WebP images are translated along with the caption. |
 | **Apps → Translate from here** | Privately translate the selected message and up to nine newer messages that existed when invoked. |
 | `/translation-language` | Set a preferred language, or use `clear` to return to your Discord language. |
 
@@ -165,6 +165,10 @@ falling back to English. The commands use your Discord interaction language unle
 They work outside configured translation channels, but not in DMs. For
 **Translate from here**, you and the bot need channel and message-history access;
 empty messages count toward the limit and attachments are not translated.
+For image translation, set `OPENAI_IMAGE_MODEL` with the OpenAI provider. It
+supports one static image attachment up to 10 MB and 20 megapixels per message;
+images are sent to OpenAI only when **Translate message** is invoked. The
+original image is not stored by the bot. **Translate from here** remains text-only.
 
 ## Troubleshooting
 
