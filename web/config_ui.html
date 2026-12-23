@@ -144,7 +144,7 @@
     </section>
     <section class="panel" id="panel-single" role="tabpanel" aria-labelledby="tab-single" hidden>
       <h2 data-i18n="singleChannels">Einzelne Channel-Übersetzungen</h2>
-      <p data-i18n="singleHelp">Übersetze in einem Channel zwischen zwei Sprachen. Dieser Channel darf keiner Gruppe angehören.</p>
+      <p data-i18n="singleHelp">Übersetze in einem Channel zwischen zwei bis fünf Sprachen. Dieser Channel darf keiner Gruppe angehören.</p>
       <p class="empty-state" id="single-empty" data-i18n="singleEmpty" hidden>Noch keine Einzelübersetzungen. Füge eine hinzu, um in einem Channel zu übersetzen.</p>
       <div id="single-channels"></div>
       <button type="button" class="secondary" id="add-single" data-i18n="addSingle" disabled>Einzelübersetzung hinzufügen</button>
@@ -474,17 +474,34 @@
       updateEmptyStates();
     }
     function addSingleChannel(channel = {id: "", languages: []}) {
-      const box = el("fieldset"), row = el("div");
-      row.className = "row";
+      const box = el("fieldset"), languageList = el("div");
+      const add = translated("button", "addLanguage");
+      add.type = "button"; add.className = "secondary add-single-language";
+      function updateLanguages() {
+        const rows = [...languageList.children];
+        add.disabled = rows.length >= 5;
+        rows.forEach((row, index) => {
+          i18n.message(row.querySelector(".language-picker label"),
+            index === 0 ? "firstLanguage" : index === 1 ? "secondLanguage" : "numberedLanguage",
+            {number: index + 1});
+          row.querySelector(".remove-single-language").disabled = rows.length <= 2;
+        });
+      }
+      function addLanguage(value = "") {
+        if (languageList.children.length >= 5) return;
+        const row = el("div"); row.className = "row single-language";
+        const removeLanguage = translated("button", "removeLanguage");
+        removeLanguage.type = "button"; removeLanguage.className = "secondary remove-single-language";
+        removeLanguage.onclick = () => { row.remove(); updateLanguages(); };
+        row.append(languageSelect(value, true), removeLanguage);
+        languageList.appendChild(row); updateLanguages();
+      }
       const remove = translated("button", "removeSingle");
       remove.type = "button"; remove.className = "secondary"; remove.onclick = () => { box.remove(); updateEmptyStates(); };
       box.append(translated("legend", "singleChannel"), channelSelect("singleChannel", channel.id, true));
-      row.append(
-        languageSelect(channel.languages[0], true, "firstLanguage"),
-        languageSelect(channel.languages[1], true, "secondLanguage"),
-        remove
-      );
-      box.append(row, channelOptions(channel)); singleChannels.appendChild(box);
+      (channel.languages.length ? channel.languages : ["", ""]).forEach(addLanguage);
+      add.onclick = () => addLanguage();
+      box.append(languageList, add, remove, channelOptions(channel)); singleChannels.appendChild(box);
       updateEmptyStates();
     }
     function addGlossaryEntry(entry = {}) {

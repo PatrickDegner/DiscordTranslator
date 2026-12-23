@@ -66,13 +66,16 @@ class DashboardBrowserTests(unittest.TestCase):
         <script>
         const privateSettings = {users: [], enabled: false};
         const accessSettings = {users: []};
+        let savedSettings = null;
+        const languageNames = {en: "English", de: "German", fr: "French", es: "Spanish", it: "Italian"};
         window.fetch = async (path, options = {}) => {
           if (path === "/api/private-translation-users" && location.search === "?not-owner")
             return new Response("{}", {status: 403});
           const responses = {
             "/api/servers": {servers: location.search === "?no-servers" ? [] : [{id: "1", name: "Example"}]},
-            "/api/languages": {languages: []},
-            "/api/settings": {groups: [], single_channels: [], glossary: [{
+            "/api/languages": {languages: Object.entries(languageNames).map(([code, name]) =>
+              ({code, name, names: {en: name, de: name, ru: name}}))},
+            "/api/settings": {groups: [], single_channels: [{id: "10", languages: ["en", "de", "fr"]}], glossary: [{
               source_language: "en", target_language: "de", source_term: "quest", target_term: "Aufgabe"
             }]},
             "/api/access-users": accessSettings,
@@ -83,6 +86,8 @@ class DashboardBrowserTests(unittest.TestCase):
             Object.assign(privateSettings, JSON.parse(options.body));
           if (path === "/api/access-users" && options.method === "PUT")
             Object.assign(accessSettings, JSON.parse(options.body));
+          if (path === "/api/settings" && options.method === "POST")
+            savedSettings = JSON.parse(options.body);
           if (path === "/api/discord-user") {
             const {id} = JSON.parse(options.body);
             return id === "9999"
@@ -135,6 +140,33 @@ class DashboardBrowserTests(unittest.TestCase):
           if (!source.isConnected || !target.isConnected || source.value !== "adventure" ||
               target.value !== "Aufgabe") {
             document.body.dataset.testResult = "lost"; return;
+          }
+          document.querySelector("#tab-single").click();
+          const single = document.querySelector("#single-channels fieldset");
+          const addLanguage = single.querySelector(".add-single-language");
+          if (single.querySelectorAll(".single-language").length !== 3) {
+            document.body.dataset.testResult = "languages-load-failed"; return;
+          }
+          for (const code of ["es", "it"]) {
+            addLanguage.click();
+            const picker = [...single.querySelectorAll(".single-language")].at(-1);
+            picker.querySelector('[role="combobox"]').click();
+            const option = [...picker.querySelectorAll(".language-option")].find(item => item.textContent.endsWith(`(${code})`));
+            if (!option) { document.body.dataset.testResult = "language-option-missing"; return; }
+            option.click();
+          }
+          if (!addLanguage.disabled || single.querySelectorAll(".single-language").length !== 5) {
+            document.body.dataset.testResult = "language-limit-failed"; return;
+          }
+          document.querySelector("#form").requestSubmit();
+          for (let i = 0; i < 100 && !savedSettings; i++)
+            await new Promise(resolve => setTimeout(resolve, 10));
+          if (savedSettings?.single_channels[0].languages.join(",") !== "en,de,fr,es,it") {
+            document.body.dataset.testResult = "language-save-failed"; return;
+          }
+          single.querySelector(".remove-single-language").click();
+          if (addLanguage.disabled || single.querySelectorAll(".single-language").length !== 4) {
+            document.body.dataset.testResult = "language-remove-failed"; return;
           }
           document.querySelector("#tab-access").click();
           for (let i = 0; i < 100 && document.querySelector("#access-user-panel").hidden; i++)
@@ -1417,16 +1449,23 @@ class ServerScopeTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/settings", "owner", "2", second)[0], 200)
         self.assertEqual(self.request("GET", "/api/settings", "helper", "1")[1]["single_channels"],
                          first["single_channels"])
+
+        multi = {"groups": [], "single_channels": [{"id": "10", "languages": ["en", "de", "fr", "es", "it"]}]}
+        self.assertEqual(self.request("POST", "/api/settings", "helper", "1", multi)[0], 200)
+        self.assertEqual(self.request("GET", "/api/settings", "helper", "1")[1]["single_channels"],
+                         multi["single_channels"])
         self.assertEqual(self.request("GET", "/api/settings", "helper", "2")[0], 403)
         self.assertEqual(self.request("POST", "/api/settings", "helper", "1", {"groups": []})[0], 200)
         self.assertEqual(self.request("GET", "/api/settings", "owner", "2")[1]["single_channels"],
                          second["single_channels"])
         self.assertEqual(self.request("GET", "/api/settings", "helper", "1")[1]["single_channels"],
-                         first["single_channels"])
+                         multi["single_channels"])
 
         invalid = [
             [{"id": "30", "languages": ["en", "de"]}],
             [{"id": "10", "languages": ["en", "English"]}],
+            [{"id": "10", "languages": ["en", "de", "fr", "es", "it", "ru"]}],
+            [{"id": "10", "languages": ["en", "de", "French", "fr"]}],
             [{"id": "10", "languages": ["en"]}],
             [{"id": "0", "languages": ["en", "de"]}],
             [{"id": "10", "languages": ["en", "de"]}, {"id": "010", "languages": ["fr", "de"]}],
