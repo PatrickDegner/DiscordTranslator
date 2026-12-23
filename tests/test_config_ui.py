@@ -52,7 +52,7 @@ def write_oauth_settings(path: Path, owner_id: str = "456") -> None:
 
 
 class DashboardBrowserTests(unittest.TestCase):
-    def test_glossary_fields_survive_language_changes(self) -> None:
+    def test_glossary_and_private_access_controls(self) -> None:
         candidates = [
             shutil.which("chromium"), shutil.which("chromium-browser"), shutil.which("google-chrome"),
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -64,7 +64,7 @@ class DashboardBrowserTests(unittest.TestCase):
 
         fixture = """
         <script>
-        window.fetch = async path => {
+        window.fetch = async (path, options = {}) => {
           const responses = {
             "/api/servers": {servers: [{id: "1", name: "Example"}]},
             "/api/languages": {languages: []},
@@ -72,15 +72,18 @@ class DashboardBrowserTests(unittest.TestCase):
               source_language: "en", target_language: "de", source_term: "quest", target_term: "Aufgabe"
             }]},
             "/api/access-users": {users: []},
+            "/api/private-translation-users": {users: []},
             "/api/channels": {servers: []}
           };
-          return new Response(JSON.stringify(responses[path]), {status: 200});
+          const result = path === "/api/private-translation-users" && options.method === "PUT"
+            ? JSON.parse(options.body) : responses[path];
+          return new Response(JSON.stringify(result), {status: 200});
         };
         </script>
         """
         check = """
         <script>
-        const timer = setInterval(() => {
+        const timer = setInterval(async () => {
           if (document.querySelector("#save").disabled) return;
           clearInterval(timer);
           const source = document.querySelector(".source_term");
@@ -92,9 +95,24 @@ class DashboardBrowserTests(unittest.TestCase):
             language.value = locale;
             language.dispatchEvent(new Event("change", {bubbles: true}));
           }
-          document.body.dataset.testResult =
-            source.isConnected && target.isConnected && source.value === "adventure" &&
-            target.value === "Aufgabe" ? "pass" : "lost";
+          if (!source.isConnected || !target.isConnected || source.value !== "adventure" ||
+              target.value !== "Aufgabe") {
+            document.body.dataset.testResult = "lost"; return;
+          }
+          document.querySelector("#tab-access").click();
+          document.querySelector("#private-user-id").value = "1234";
+          document.querySelector("#private-user-name").value = "Friend";
+          document.querySelector("#private-user-form").requestSubmit();
+          for (let i = 0; i < 100 && !document.querySelector("#private-user-list button"); i++)
+            await new Promise(resolve => setTimeout(resolve, 10));
+          const row = document.querySelector("#private-user-list");
+          if (!row.textContent.includes("Friend") || !row.querySelector("button")) {
+            document.body.dataset.testResult = "private-add-failed"; return;
+          }
+          row.querySelector("button").click();
+          for (let i = 0; i < 100 && row.querySelector("button"); i++)
+            await new Promise(resolve => setTimeout(resolve, 10));
+          document.body.dataset.testResult = row.querySelector("button") ? "private-remove-failed" : "pass";
         }, 10);
         </script>
         """
@@ -134,7 +152,7 @@ class DashboardBrowserTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue('data-test-result="pass"' in result.stdout,
-                                "Glossary fields were missing or lost their values after changing language")
+                                "Dashboard glossary or private-chat access controls did not work")
         finally:
             server.shutdown()
             server.server_close()
@@ -1196,6 +1214,22 @@ class ServerScopeTests(unittest.TestCase):
         self.assertEqual(self.request("PUT", "/api/access-users", "owner", "2", {"users": []})[0], 200)
         self.assertEqual(self.request("GET", "/api/servers", "helper")[0], 401)
         self.assertEqual(self.request("POST", "/api/legacy", "owner", "1", {})[0], 404)
+
+    def test_private_translation_access_is_global_and_owner_managed(self) -> None:
+        endpoint = "/api/private-translation-users"
+        self.assertEqual(self.request("GET", endpoint, "helper")[0], 403)
+        self.assertEqual(self.request("PUT", endpoint, "helper", data={"users": []})[0], 403)
+        self.assertEqual(self.request("GET", endpoint, "owner"), (200, {"users": []}))
+        users = [{"id": "1234", "name": "Friend"}]
+        self.assertEqual(self.request("PUT", endpoint, "owner", data={"users": users}), (200, {"users": users}))
+        path = self.env_path.with_name("private_translation_users.json")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"users": users})
+        self.assertEqual(self.request("GET", endpoint, "owner", "2"), (200, {"users": users}))
+        self.assertEqual(self.request("PUT", endpoint, "owner", data={"users": [{"id": "456"}]})[0], 400)
+        self.assertEqual(self.request("PUT", endpoint, "owner", data={"users": [{"id": "bad"}]})[0], 400)
+        self.assertEqual(self.request("GET", endpoint, "owner")[1]["users"], users)
+        self.assertEqual(self.request("PUT", endpoint, "owner", data={"users": []})[0], 200)
+        self.assertEqual(self.request("GET", endpoint, "owner")[1]["users"], [])
 
     def test_single_channels_are_scoped_validated_and_preserved_for_old_clients(self) -> None:
         settings_path = self.env_path.with_name("settings.json")
