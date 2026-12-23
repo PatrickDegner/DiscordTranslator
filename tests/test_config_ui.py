@@ -21,7 +21,7 @@ import discord
 from web.config_ui import (
     ADMIN_SESSION_COOKIE, DISCORD_OAUTH_SETTINGS, ENV_PATH, HTML_PATH, I18N_PATH, LOGO_PATH,
     OAUTH_STATE_COOKIE, ConfigServer, available_languages,
-    catalog_from_client, configuration_data, discover_channels, discord_oauth_user, effective_web_settings,
+    catalog_from_client, configuration_data, discover_channels, discord_oauth_user, discord_username, effective_web_settings,
     live_discovery,
     read_settings, save_configuration, save_server_access,
 )
@@ -65,6 +65,7 @@ class DashboardBrowserTests(unittest.TestCase):
         fixture = """
         <script>
         const privateSettings = {users: [], enabled: false};
+        const accessSettings = {users: []};
         window.fetch = async (path, options = {}) => {
           if (path === "/api/private-translation-users" && location.search === "?not-owner")
             return new Response("{}", {status: 403});
@@ -74,12 +75,20 @@ class DashboardBrowserTests(unittest.TestCase):
             "/api/settings": {groups: [], single_channels: [], glossary: [{
               source_language: "en", target_language: "de", source_term: "quest", target_term: "Aufgabe"
             }]},
-            "/api/access-users": {users: []},
+            "/api/access-users": accessSettings,
             "/api/private-translation-users": privateSettings,
             "/api/channels": {servers: []}
           };
           if (path === "/api/private-translation-users" && options.method === "PUT")
             Object.assign(privateSettings, JSON.parse(options.body));
+          if (path === "/api/access-users" && options.method === "PUT")
+            Object.assign(accessSettings, JSON.parse(options.body));
+          if (path === "/api/discord-user") {
+            const {id} = JSON.parse(options.body);
+            return id === "9999"
+              ? new Response(JSON.stringify({error: "Discord user not found."}), {status: 404})
+              : new Response(JSON.stringify({id, name: "Friend"}), {status: 200});
+          }
           const result = responses[path];
           return new Response(JSON.stringify(result), {status: 200});
         };
@@ -99,7 +108,12 @@ class DashboardBrowserTests(unittest.TestCase):
             document.querySelector("#private-enabled-form").requestSubmit();
             for (let i = 0; i < 100 && document.querySelector("#private-enabled-form button").disabled; i++)
               await new Promise(resolve => setTimeout(resolve, 10));
-            document.body.dataset.testResult = privateSettings.enabled ? "pass" : "no-server-enable-failed";
+            document.querySelector("#private-user-id").value = "1234";
+            document.querySelector("#private-user-form").requestSubmit();
+            for (let i = 0; i < 100 && !privateSettings.users.length; i++)
+              await new Promise(resolve => setTimeout(resolve, 10));
+            document.body.dataset.testResult = privateSettings.enabled &&
+              privateSettings.users[0]?.name === "Friend" ? "pass" : "no-server-add-failed";
             return;
           }
           if (document.querySelector("#save").disabled) return;
@@ -122,6 +136,26 @@ class DashboardBrowserTests(unittest.TestCase):
               target.value !== "Aufgabe") {
             document.body.dataset.testResult = "lost"; return;
           }
+          document.querySelector("#tab-access").click();
+          for (let i = 0; i < 100 && document.querySelector("#access-user-panel").hidden; i++)
+            await new Promise(resolve => setTimeout(resolve, 10));
+          document.querySelector("#access-user-id").value = "5678";
+          document.querySelector("#access-user-form").requestSubmit();
+          for (let i = 0; i < 100 && !accessSettings.users.length; i++)
+            await new Promise(resolve => setTimeout(resolve, 10));
+          if (accessSettings.users.length !== 1 || accessSettings.users[0].name !== "Friend") {
+            document.body.dataset.testResult = "access-add-failed"; return;
+          }
+          for (let i = 0; i < 100 && document.querySelector("#access-user-form button").disabled; i++)
+            await new Promise(resolve => setTimeout(resolve, 10));
+          document.querySelector("#access-user-id").value = "9999";
+          document.querySelector("#access-user-form").requestSubmit();
+          for (let i = 0; i < 100 && !document.querySelector("#access-user-status").classList.contains("error"); i++)
+            await new Promise(resolve => setTimeout(resolve, 10));
+          if (accessSettings.users.length !== 1 ||
+              !document.querySelector("#access-user-status").classList.contains("error")) {
+            document.body.dataset.testResult = "access-lookup-failure"; return;
+          }
           document.querySelector("#server-selector").value = "";
           document.querySelector("#global-settings").click();
           if (!document.querySelector("#global-settings-dialog").open) {
@@ -135,7 +169,6 @@ class DashboardBrowserTests(unittest.TestCase):
             document.body.dataset.testResult = "enable-failed"; return;
           }
           document.querySelector("#private-user-id").value = "1234";
-          document.querySelector("#private-user-name").value = "Friend";
           document.querySelector("#private-user-form").requestSubmit();
           for (let i = 0; i < 100 && !document.querySelector("#private-user-list button"); i++)
             await new Promise(resolve => setTimeout(resolve, 10));
@@ -146,7 +179,15 @@ class DashboardBrowserTests(unittest.TestCase):
           row.querySelector("button").click();
           for (let i = 0; i < 100 && row.querySelector("button"); i++)
             await new Promise(resolve => setTimeout(resolve, 10));
-          document.body.dataset.testResult = row.querySelector("button") ? "private-remove-failed" : "pass";
+          if (row.querySelector("button")) {
+            document.body.dataset.testResult = "private-remove-failed"; return;
+          }
+          document.querySelector("#private-user-id").value = "9999";
+          document.querySelector("#private-user-form").requestSubmit();
+          for (let i = 0; i < 100 && !document.querySelector("#private-user-status").classList.contains("error"); i++)
+            await new Promise(resolve => setTimeout(resolve, 10));
+          document.body.dataset.testResult = privateSettings.users.length === 0 &&
+            document.querySelector("#private-user-status").classList.contains("error") ? "pass" : "lookup-failure";
         }, 10);
         </script>
         """
@@ -408,12 +449,46 @@ class FakeOAuthSession:
         self.requests.append(("POST", url, data))
         return next(self.responses)
 
-    def get(self, url: str, *, headers: dict[str, str]) -> FakeOAuthResponse:
+    def get(self, url: str, *, headers: dict[str, str], **kwargs: object) -> FakeOAuthResponse:
         self.requests.append(("GET", url, headers))
         return next(self.responses)
 
 
 class DiscordOAuthTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_username_lookup_uses_user_id_and_bot_authorization(self) -> None:
+        requests = []
+        options = {}
+
+        def create_session(**kwargs: object) -> FakeOAuthSession:
+            options.update(kwargs)
+            return FakeOAuthSession(
+                [FakeOAuthResponse(200, {"id": "1234", "username": "friend", "global_name": "Friend"})],
+                requests,
+                **kwargs,
+            )
+
+        with patch("web.config_ui.aiohttp.ClientSession", side_effect=create_session):
+            self.assertEqual(await discord_username("1234", "test-token"), "friend")
+        self.assertEqual(requests, [
+            ("GET", "https://discord.com/api/v10/users/1234", {"Authorization": "Bot test-token"}),
+        ])
+        self.assertFalse(options["trust_env"])
+
+    async def test_bot_username_lookup_reports_discord_errors_and_invalid_responses(self) -> None:
+        cases = (
+            (FakeOAuthResponse(404, {}), LookupError, "Discord user not found"),
+            (FakeOAuthResponse(429, {}), RuntimeError, "rate limiting"),
+            (FakeOAuthResponse(403, {}), RuntimeError, "Could not look up"),
+            (FakeOAuthResponse(200, {"id": "456", "username": "wrong"}), RuntimeError, "invalid user response"),
+            (FakeOAuthResponse(200, {"id": "1234", "username": ""}), RuntimeError, "invalid user response"),
+        )
+        for response, error, message in cases:
+            with self.subTest(status=response.status, payload=response.payload), \
+                 patch("web.config_ui.aiohttp.ClientSession",
+                       side_effect=lambda **kwargs: FakeOAuthSession([response], [], **kwargs)):
+                with self.assertRaisesRegex(error, message):
+                    await discord_username("1234", "test-token")
+
     async def test_exchanges_code_and_uses_bearer_identity_endpoint(self) -> None:
         requests = []
         session_options = {}
@@ -1268,6 +1343,50 @@ class ServerScopeTests(unittest.TestCase):
         self.assertEqual(self.request("GET", endpoint, "owner")[1]["users"], users)
         self.assertEqual(self.request("PUT", endpoint, "owner", data={"users": []})[0], 200)
         self.assertEqual(self.request("GET", endpoint, "owner")[1]["users"], [])
+
+    def test_discord_user_lookup_is_owner_only_and_not_server_scoped(self) -> None:
+        endpoint = "/api/discord-user"
+        with patch("web.config_ui.discord_username", new_callable=AsyncMock, return_value="friend") as lookup:
+            self.assertEqual(self.request("POST", endpoint, "helper", data={"id": "1234"})[0], 403)
+            self.assertEqual(self.request("POST", endpoint, "missing", data={"id": "1234"})[0], 401)
+            conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+            try:
+                conn.request("POST", endpoint, json.dumps({"id": "1234"}), {
+                    "Host": "admin.example.test",
+                    "Origin": "https://other.example.test",
+                    "Cookie": f"{ADMIN_SESSION_COOKIE}=owner",
+                })
+                response = conn.getresponse()
+                self.assertEqual(response.status, 403)
+                response.read()
+            finally:
+                conn.close()
+            for user_id in ("0", "01234", "bad", "1" * 21, 1234):
+                self.assertEqual(self.request("POST", endpoint, "owner", data={"id": user_id})[0], 400)
+            lookup.assert_not_awaited()
+            self.assertEqual(self.request("POST", endpoint, "owner", data={"id": "1234"}),
+                             (200, {"id": "1234", "name": "friend"}))
+            lookup.assert_awaited_once_with("1234", "bot-secret")
+            lookup.side_effect = LookupError("Discord user not found.")
+            self.assertEqual(self.request("POST", endpoint, "owner", data={"id": "9999"}),
+                             (404, {"error": "Discord user not found."}))
+            lookup.side_effect = RuntimeError("Could not look up the Discord user. Please try again later.")
+            self.assertEqual(self.request("POST", endpoint, "owner", data={"id": "1234"})[0], 502)
+
+    def test_resolved_username_can_be_saved_for_both_access_types(self) -> None:
+        requests = []
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("web.config_ui.aiohttp.ClientSession", side_effect=lambda **kwargs: FakeOAuthSession(
+                 [FakeOAuthResponse(200, {"id": "1234", "username": "friend"})], requests, **kwargs,
+             )):
+            code, user = self.request("POST", "/api/discord-user", "owner", data={"id": "1234"})
+        self.assertEqual((code, user), (200, {"id": "1234", "name": "friend"}))
+        existing = {"id": "999", "name": "Helper"}
+        self.assertEqual(self.request("PUT", "/api/access-users", "owner", "1",
+                                      {"users": [existing, user]})[1]["users"], [existing, user])
+        self.assertEqual(self.request("PUT", "/api/private-translation-users", "owner",
+                                      data={"users": [user]})[1]["users"], [user])
+        self.assertEqual(requests[0][2], {"Authorization": "Bot bot-secret"})
 
     def test_private_translation_enablement_migrates_and_preserves_users(self) -> None:
         endpoint = "/api/private-translation-users"
