@@ -92,7 +92,7 @@ def normalize_admin_web_users(users: object, owner_id: str) -> dict[str, str]:
     return normalized
 
 
-def valid_server_id(value: object) -> bool:
+def valid_discord_id(value: object) -> bool:
     return (
         isinstance(value, str) and value.isascii() and value.isdecimal()
         and len(value) <= 20 and int(value) > 0 and str(int(value)) == value
@@ -110,7 +110,7 @@ def read_server_access(path: Path, owner_id: str) -> dict[str, dict[str, str]]:
         raise ValueError("Die gespeicherten Server-Zugriffe sind ungültig.")
     result = {}
     for server_id, users in data["servers"].items():
-        if not valid_server_id(server_id):
+        if not valid_discord_id(server_id):
             raise ValueError("Die gespeicherten Server-Zugriffe sind ungültig.")
         result[server_id] = normalize_admin_web_users(users, owner_id)
     return result
@@ -222,6 +222,34 @@ async def discord_oauth_user(
     if not isinstance(display_name, str) or not display_name.strip():
         display_name = user_id
     return {"id": str(int(user_id)), "name": display_name.strip()}
+
+
+async def discord_username(user_id: str, token: str) -> str:
+    timeout = aiohttp.ClientTimeout(total=15)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as http:
+            async with http.get(
+                f"https://discord.com/api/v10/users/{user_id}",
+                headers={"Authorization": f"Bot {token}"},
+                allow_redirects=False,
+            ) as response:
+                if response.status == 404:
+                    raise LookupError("Discord user not found.")
+                if response.status == 429:
+                    raise RuntimeError("Discord is rate limiting user lookups. Please try again later.")
+                if response.status != 200:
+                    logging.warning("Discord user lookup failed with HTTP %s.", response.status)
+                    raise RuntimeError("Could not look up the Discord user. Please try again later.")
+                user = await response.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        raise RuntimeError("Could not look up the Discord user. Please try again later.") from exc
+    if (
+        not isinstance(user, dict) or user.get("id") != user_id
+        or not isinstance(user.get("username"), str) or not user["username"].strip()
+        or len(user["username"].strip()) > 80
+    ):
+        raise RuntimeError("Discord returned an invalid user response.")
+    return user["username"].strip()
 
 
 def configuration_data(channels_path: Path) -> dict:
@@ -404,7 +432,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 hmac.compare_digest(user_id, self.server.owner_id)
                 or user_id in self.server.server_access.get(server_id, {})
             )
-        if not valid_server_id(server_id) or not allowed:
+        if not valid_discord_id(server_id) or not allowed:
             self.send_json(403, {"error": "Kein Zugriff auf diesen Discord-Server."})
             return None
         server = next((item for item in self.server.discover_servers() if item["id"] == server_id), None)
@@ -738,7 +766,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
         if not self.expected_host() or self.headers.get("Origin") != self.server.public_origin:
             self.send_json(403, {"error": "Zugriff verweigert."})
             return
-        if self.path not in ("/api/settings", "/api/channels", "/logout"):
+        if self.path not in ("/api/settings", "/api/channels", "/api/discord-user", "/logout"):
             self.send_json(404, {"error": "Nicht gefunden."})
             return
         if not self.authorized():
@@ -761,6 +789,27 @@ class ConfigHandler(BaseHTTPRequestHandler):
             if not 0 < length <= MAX_BODY:
                 raise ValueError("Ungültige Anfragelänge.")
             data = json.loads(self.rfile.read(length))
+            if self.path == "/api/discord-user":
+                if not self.is_owner_session():
+                    self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
+                    return
+                if not isinstance(data, dict) or not valid_discord_id(data.get("id")):
+                    raise ValueError("Die Nutzerliste muss gültige Discord-Benutzer-IDs enthalten.")
+                with self.server.settings_lock:
+                    settings = read_settings(self.server.env_path)
+                token = os.environ.get("DISCORD_BOT_TOKEN", settings.get("DISCORD_BOT_TOKEN", "")).strip()
+                if not token:
+                    raise RuntimeError("Bitte DISCORD_BOT_TOKEN in der .env setzen.")
+                try:
+                    username = asyncio.run(discord_username(data["id"], token))
+                except LookupError as exc:
+                    self.send_json(404, {"error": str(exc)})
+                    return
+                if not self.authorized() or not self.is_owner_session():
+                    self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
+                    return
+                self.send_json(200, {"id": data["id"], "name": username})
+                return
             server = self.selected_server()
             if server is None:
                 return
@@ -813,7 +862,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
             self.send_json(500, {"error": "Einstellungen konnten nicht gespeichert werden."})
             return
         except RuntimeError as exc:
-            logging.exception("Could not load dashboard server or channel data.")
+            logging.exception("Could not complete the dashboard Discord request.")
             self.send_json(502, {"error": str(exc)})
             return
         self.send_json(200, {"message": "Gespeichert. Der laufende Bot übernimmt Änderungen innerhalb von 20 Sekunden."})

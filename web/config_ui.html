@@ -102,14 +102,9 @@
         <button type="submit" class="secondary" data-i18n="saveSettings">Einstellungen speichern</button>
       </form>
       <form id="private-user-form">
-        <div class="row">
-          <label><span data-i18n="userId">Discord-Benutzer-ID</span>
-            <input id="private-user-id" inputmode="numeric" pattern="[0-9]+" maxlength="20" autocomplete="off" required>
-          </label>
-          <label><span data-i18n="userName">Bezeichnung (optional)</span>
-            <input id="private-user-name" maxlength="80" autocomplete="off">
-          </label>
-        </div>
+        <label><span data-i18n="userId">Discord-Benutzer-ID</span>
+          <input id="private-user-id" inputmode="numeric" pattern="[0-9]+" maxlength="20" autocomplete="off" required>
+        </label>
         <button type="submit" class="secondary" data-i18n="addAccess">Zugriff hinzufügen</button>
       </form>
       <div id="private-user-list" aria-live="polite"></div>
@@ -173,14 +168,9 @@
   <div id="access-user-panel" hidden>
     <p data-i18n="accessHelp">Nur der Hauptadmin kann Benutzer für den gewählten Server freischalten. Diese Benutzer können nur die Server verwalten, für die sie ausdrücklich freigeschaltet wurden.</p>
     <form id="access-user-form">
-      <div class="row">
-        <label><span data-i18n="userId">Discord-Benutzer-ID</span>
-          <input id="access-user-id" inputmode="numeric" pattern="[0-9]+" maxlength="20" autocomplete="off" required>
-        </label>
-        <label><span data-i18n="userName">Bezeichnung (optional)</span>
-          <input id="access-user-name" maxlength="80" autocomplete="off">
-        </label>
-      </div>
+      <label><span data-i18n="userId">Discord-Benutzer-ID</span>
+        <input id="access-user-id" inputmode="numeric" pattern="[0-9]+" maxlength="20" autocomplete="off" required>
+      </label>
       <button type="submit" class="secondary" data-i18n="addAccess">Zugriff hinzufügen</button>
     </form>
     <div id="access-user-list" aria-live="polite"></div>
@@ -205,7 +195,6 @@
     const accessUserPanel = document.querySelector("#access-user-panel");
     const accessUserForm = document.querySelector("#access-user-form");
     const accessUserIdInput = document.querySelector("#access-user-id");
-    const accessUserNameInput = document.querySelector("#access-user-name");
     const accessUserList = document.querySelector("#access-user-list");
     const accessUserStatus = document.querySelector("#access-user-status");
     const settingsNotice = document.querySelector("#settings-notice");
@@ -216,7 +205,6 @@
     const privateEnabled = document.querySelector("#private-enabled");
     const privateUserForm = document.querySelector("#private-user-form");
     const privateUserId = document.querySelector("#private-user-id");
-    const privateUserName = document.querySelector("#private-user-name");
     const privateUserList = document.querySelector("#private-user-list");
     const privateUserStatus = document.querySelector("#private-user-status");
     const tabs = [...document.querySelectorAll('[role="tab"]')];
@@ -602,18 +590,30 @@
         }
       }
     }
+    async function lookupDiscordUser(id) {
+      return await request("/api/discord-user", {method: "POST", body: JSON.stringify({id})});
+    }
     accessUserForm.onsubmit = async event => {
       event.preventDefault();
+      const button = accessUserForm.querySelector('button[type="submit"]');
+      if (button.disabled) return;
       const id = accessUserIdInput.value.trim();
       if (!/^[0-9]{1,20}$/.test(id) || accessUsers.some(user => user.id === id)) {
         i18n.message(accessUserStatus, "invalidUser");
         accessUserStatus.className = "error";
         return;
       }
-      if (await saveAccessUsers([...accessUsers, {
-        id, name: accessUserNameInput.value.trim()
-      }])) {
-        accessUserIdInput.value = ""; accessUserNameInput.value = "";
+      accessUserPanel.querySelectorAll("button, input").forEach(item => { item.disabled = true; });
+      serverSelector.disabled = true;
+      i18n.message(accessUserStatus, "lookingUpUser"); accessUserStatus.className = "";
+      try {
+        const user = await lookupDiscordUser(id);
+        if (await saveAccessUsers([...accessUsers, user])) accessUserIdInput.value = "";
+      } catch (error) {
+        showError(accessUserStatus, error);
+      } finally {
+        accessUserPanel.querySelectorAll("button, input").forEach(item => { item.disabled = false; });
+        serverSelector.disabled = false;
       }
     };
     function renderPrivateUsers() {
@@ -676,14 +676,25 @@
     };
     privateUserForm.onsubmit = async event => {
       event.preventDefault();
+      const button = privateUserForm.querySelector('button[type="submit"]');
+      if (button.disabled) return;
       const id = privateUserId.value.trim();
       if (!/^[0-9]{1,20}$/.test(id) || privateUsers.some(user => user.id === id)) {
         i18n.message(privateUserStatus, "invalidUser");
         privateUserStatus.className = "error";
         return;
       }
-      if (await savePrivateSettings({users: [...privateUsers, {id, name: privateUserName.value.trim()}]})) {
-        privateUserId.value = ""; privateUserName.value = "";
+      privateUserPanel.querySelectorAll("button").forEach(item => { item.disabled = true; });
+      privateUserId.disabled = true; privateEnabled.disabled = true;
+      i18n.message(privateUserStatus, "lookingUpUser"); privateUserStatus.className = "";
+      try {
+        const user = await lookupDiscordUser(id);
+        if (await savePrivateSettings({users: [...privateUsers, user]})) privateUserId.value = "";
+      } catch (error) {
+        showError(privateUserStatus, error);
+      } finally {
+        privateUserPanel.querySelectorAll("button").forEach(item => { item.disabled = false; });
+        privateUserId.disabled = false; privateEnabled.disabled = false;
       }
     };
     document.querySelector("#logout").onclick = async () => {
@@ -756,7 +767,7 @@
       groups.replaceChildren(); singleChannels.replaceChildren(); glossary.replaceChildren(); servers = []; channelsLoaded = false;
       document.querySelectorAll(".empty-state").forEach(node => { node.hidden = true; });
       accessUserPanel.hidden = true;
-      accessUserIdInput.value = ""; accessUserNameInput.value = "";
+      accessUserIdInput.value = "";
       [status, channelStatus, accessUserStatus].forEach(i18n.clear);
       [status, channelStatus, accessUserStatus].forEach(node => { node.className = ""; });
       i18n.clear(serverStatus); serverStatus.className = ""; serverHelp.hidden = true; retryServer.hidden = true; channelHelp.hidden = true;
@@ -782,7 +793,7 @@
     }
     serverSelector.onchange = async () => {
       const next = serverSelector.value;
-      if ((settingsDirty || accessUserIdInput.value || accessUserNameInput.value) &&
+      if ((settingsDirty || accessUserIdInput.value) &&
           !confirm(t("confirmSwitch"))) {
         serverSelector.value = selectedServer;
         return;

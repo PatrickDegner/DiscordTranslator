@@ -71,6 +71,9 @@ The callback must use HTTPS except on `localhost`, `127.0.0.1`, or `::1`.
 
 Access is based on Discord user IDs, not roles or membership. The **Access**
 tab saves changes separately from channel and glossary settings.
+When adding website or private-chat access, enter the user's Discord ID; the
+bot looks up their username. If the lookup fails, access is not added. The
+saved username is a snapshot and does not update automatically.
 Sessions are in memory; restarting the website signs users out.
 
 For standalone setup, run `python -m web.config_ui`. Stop it before starting
