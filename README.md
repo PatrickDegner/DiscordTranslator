@@ -14,7 +14,7 @@ Powered by Google Gemini or OpenAI.
 | Feature | How it helps |
 | --- | --- |
 | **Multilingual channel groups** | Connect two or more language-specific channels on the same server so people can converse across them. |
-| **Single-channel translation** | Let people use two languages in one shared channel, with translated replies in the other language. |
+| **Single-channel translation** | Let people use two to five languages in one shared channel, with translations in the other configured languages. |
 | **Public thread support** | Mirror public-thread conversations across grouped channels; threads in a single-channel setup inherit their parent channel's controls. |
 | **Private message translation** | Translate a selected message or up to 10 messages from a chosen point, visible only to you. |
 | **Image text translation** | Privately translate readable text in an attached image, together with its caption, using the existing **Translate message** action. Requires an opt-in OpenAI image model. |
@@ -139,7 +139,7 @@ configured URL, sign in with Discord, and:
 | Tab | Use it to… |
 | --- | --- |
 | **Channel groups** | Connect channels on one server; translation works in both directions. |
-| **Single-channel translations** | Choose one channel and two distinct languages. |
+| **Single-channel translations** | Choose one channel and two to five distinct languages. |
 | **Glossary** | Specify preferred source and target terms for a language pair. |
 | **Access** | Let the primary admin manage dashboard access for the selected server. |
 | **Global settings** | Enable private-chat translation and approve users across all servers. |

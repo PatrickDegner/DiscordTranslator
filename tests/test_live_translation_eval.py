@@ -89,7 +89,7 @@ class LiveTranslationEval(unittest.IsolatedAsyncioTestCase):
         for text, expected_language, words in cases:
             with self.subTest(text=text):
                 result = await translator.translate_message(text, "en", ["de", "en"])
-                local = translator.single_channel_translation(text, ("en", "de"), result)
+                local = "\n".join(translator.single_channel_chunks(text, ("en", "de"), result))
                 display(f"\nSingle channel: detected={result.detected_language}, reply={local!r}")
                 self.assertIsNotNone(result.detected_language)
                 self.assertEqual(normalized_language_code(result.detected_language or ""), expected_language)

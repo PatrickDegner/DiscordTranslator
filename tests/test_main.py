@@ -888,6 +888,93 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         await translator.on_message(make_source_message(client.channels[10], message_id=124, content="`hello`"))
         self.assertEqual(calls, ["ok", "Hallo"])
 
+    async def test_multilingual_single_channel_combines_translations_and_tracks_edits(self) -> None:
+        class DetectingTranslator:
+            def __init__(self, **kwargs):
+                pass
+
+            def translate_many(self, segments, targets):
+                text = segments[0]
+                detected = {"Hello": "en", "Hallo": "de", "Hola": "es"}.get(text)
+                return TranslationBatch(detected, {language: [f"{language}:{text}"] for language in targets})
+
+        translator, client, store = self.make_translator(translator_factory=DetectingTranslator)
+        translator.routes.clear()
+        translator.single_channels = {10: ("en", "de", "fr")}
+        source = make_source_message(client.channels[10], content="Hello")
+        await translator.on_message(source)
+        self.assertEqual(len(client.channels[10].sent), 1)
+        local = client.channels[10].sent[0]
+        self.assertEqual(local.content, "🌐 EN → DE\nde:Hello\n\n🌐 EN → FR\nfr:Hello")
+        self.assertIs(local.send_kwargs["reference"], source)
+        payload = SimpleNamespace(message_id=source.id, channel_id=10)
+        source.content = "Hallo"
+        await translator.on_raw_message_edit(payload)
+        self.assertEqual(local.content, "🌐 DE → EN\nen:Hallo\n\n🌐 DE → FR\nfr:Hallo")
+        source.content = "Hola"
+        await translator.on_raw_message_edit(payload)
+        self.assertTrue(local.deleted)
+        source.content = "Hello"
+        await translator.on_raw_message_edit(payload)
+        replacement = client.channels[10].sent[-1]
+        await translator.on_raw_message_delete(SimpleNamespace(message_id=source.id))
+        self.assertTrue(replacement.deleted)
+        self.assertIsNone(store.group_for_message(source.id))
+
+    async def test_multilingual_single_channel_splits_and_shrinks_long_replies(self) -> None:
+        class LongTranslator:
+            def __init__(self, **kwargs):
+                pass
+
+            def translate_many(self, segments, targets):
+                text = segments[0]
+                return TranslationBatch("en", {
+                    language: [" ".join(f"{language}{index}" for index in range(500 if text == "long" else 1))]
+                    for language in targets
+                })
+
+        translator, client, _ = self.make_translator(translator_factory=LongTranslator)
+        translator.routes.clear()
+        translator.single_channels = {10: ("en", "de", "fr", "it", "es")}
+        source = make_source_message(client.channels[10], content="long")
+        await translator.on_message(source)
+        sent = client.channels[10].sent[:]
+        self.assertGreater(len(sent), 1)
+        self.assertTrue(all(len(item.content) <= 1900 for item in sent))
+        combined = " ".join(item.content for item in sent)
+        for language in ("DE", "FR", "IT", "ES"):
+            self.assertIn(f"🌐 EN → {language}", combined)
+        source.content = "short"
+        await translator.on_raw_message_edit(SimpleNamespace(message_id=source.id, channel_id=10))
+        self.assertIn("🌐 EN → ES", sent[0].content)
+        self.assertTrue(all(item.deleted for item in sent[1:]))
+
+    async def test_multilingual_single_channel_public_thread(self) -> None:
+        class DetectingTranslator:
+            def __init__(self, **kwargs):
+                pass
+
+            def translate_many(self, segments, targets):
+                return TranslationBatch("en", {language: [f"{language}:{segments[0]}"] for language in targets})
+
+        translator, client, _ = self.make_translator(translator_factory=DetectingTranslator)
+        translator.routes.clear()
+        translator.single_channels = {10: ("en", "de", "fr")}
+        thread_data = FakeChannel(1000)
+        thread = Mock(spec=discord.Thread)
+        thread.id = 1000
+        thread.parent_id = 10
+        thread.guild = SimpleNamespace(id=1, unavailable=False)
+        thread.type = discord.ChannelType.public_thread
+        thread.messages = thread_data.messages
+        thread.history = thread_data.history
+        thread.send = AsyncMock(side_effect=thread_data.send)
+        client.channels[1000] = thread
+        source = make_source_message(thread, content="Hello")
+        await translator.on_message(source)
+        self.assertEqual(len(thread_data.sent), 1)
+        self.assertEqual(thread_data.sent[0].content, "🌐 EN → DE\nde:Hello\n\n🌐 EN → FR\nfr:Hello")
+
     async def test_invalid_batch_response_logs_failure_without_sending_copies(self) -> None:
         translator, client, store = self.make_translator(
             channels=[(10, "en"), (20, "de")],
@@ -3398,12 +3485,15 @@ class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
                 await events["on_message"](make_source_message(client.channels[10], message_id=101))
                 self.assertEqual(client.channels[10].sent[0].content, "🌐 EN → DE\nen>de:Hello")
                 lock = translators[0].channel_queues[10]
-                save([{"id": "20", "languages": ["en", "fr"]}])
-                await wait_for_singles({20: ("en", "fr")})
+                save([{"id": "20", "languages": ["en", "fr", "de"]}])
+                await wait_for_singles({20: ("en", "fr", "de")})
                 await events["on_message"](make_source_message(client.channels[10], message_id=102))
                 await events["on_message"](make_source_message(client.channels[20], message_id=103))
                 self.assertEqual(len(client.channels[10].sent), 1)
-                self.assertEqual(client.channels[20].sent[0].content, "🌐 EN → FR\nen>fr:Hello")
+                self.assertEqual(
+                    client.channels[20].sent[0].content,
+                    "🌐 EN → FR\nen>fr:Hello\n\n🌐 EN → DE\nen>de:Hello",
+                )
                 self.assertIs(translators[0].channel_queues[10], lock)
                 client.channels[20].guild = SimpleNamespace(id=2, unavailable=False)
                 with self.assertLogs("discord_translator", level="WARNING"):

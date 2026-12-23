@@ -129,7 +129,7 @@ automatically installed.
 | --- | --- |
 | Channel groups | The provider detects the message language and translates into the group's needed languages in one request. Other channels receive the result. |
 | Local replies | If detection differs from the original channel's language, the bot replies there without mentioning the author. It skips this reply if detection is uncertain or mixed. |
-| Single-channel | The bot translates into both configured languages and replies in the other language only when detection matches one of them. |
+| Single-channel | Configure two to five languages. When detection matches one, the bot replies with the other translations combined; long replies are split as needed. |
 | Detection | Short or mixed-language messages may be detected incorrectly. |
 | Conversation context | Automatic translations and edits send the replied-to text and up to three recent non-bot messages from the same channel or thread as background. Each is limited to 500 characters. This is enabled automatically for configured channels. |
 | Authors | Without Manage Webhooks, translations are posted as the bot. Native replies are also sent as the bot with the original author's name. If a cached webhook is deleted, the bot replaces it and retries the failed send once; failures are logged. |

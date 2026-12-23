@@ -275,7 +275,7 @@ class TranslationRoute:
 @dataclass(frozen=True)
 class SingleChannel:
     guild_id: int
-    languages: tuple[str, str]
+    languages: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -1020,10 +1020,10 @@ def channel_groups_from_data(data: object) -> dict[str, list[tuple[int, str]]]:
     return groups
 
 
-def single_channels_from_ui(channels: object) -> dict[int, tuple[str, str]]:
+def single_channels_from_ui(channels: object) -> dict[int, tuple[str, ...]]:
     if not isinstance(channels, list):
         raise ValueError("Ungültige Einzelübersetzungen.")
-    parsed: dict[int, tuple[str, str]] = {}
+    parsed: dict[int, tuple[str, ...]] = {}
     for channel in channels:
         if not isinstance(channel, dict):
             raise ValueError("Ungültige Einzelübersetzung.")
@@ -1036,18 +1036,18 @@ def single_channels_from_ui(channels: object) -> dict[int, tuple[str, str]]:
             or len(channel_id) > 20
             or int(channel_id) <= 0
             or not isinstance(languages, list)
-            or len(languages) != 2
+            or not 2 <= len(languages) <= 5
             or any(not isinstance(language, str) or not language.strip()
                    or "\n" in language or "\r" in language for language in languages)
         ):
-            raise ValueError("Wähle einen Channel und zwei verschiedene Sprachen.")
-        first, second = (language.strip() for language in languages)
-        if normalized_language_code(first) == normalized_language_code(second):
-            raise ValueError("Wähle zwei verschiedene Sprachen für die Einzelübersetzung.")
+            raise ValueError("Wähle einen Channel und zwei bis fünf verschiedene Sprachen.")
+        selected = tuple(language.strip() for language in languages)
+        if len({normalized_language_code(language) for language in selected}) != len(selected):
+            raise ValueError("Wähle verschiedene Sprachen für die Einzelübersetzung.")
         identifier = int(channel_id)
         if identifier in parsed:
             raise ValueError("Jeder Channel darf nur einmal für Einzelübersetzungen verwendet werden.")
-        parsed[identifier] = (first, second)
+        parsed[identifier] = selected
     return parsed
 
 
@@ -1145,7 +1145,7 @@ def load_channel_groups(path: Path = CHANNEL_SETTINGS_PATH) -> dict[str, list[tu
 
 def single_channels_for_available_guilds(
     client: discord.Client, channels: dict[int, SingleChannel],
-) -> dict[int, tuple[str, str]]:
+) -> dict[int, tuple[str, ...]]:
     available = {}
     for channel_id, config in channels.items():
         channel = client.get_channel(channel_id)
@@ -1347,7 +1347,7 @@ class ChannelTranslator:
         self.routes: dict[int, list[TranslationRoute]] = {}
         for route in routes:
             self.routes.setdefault(route.source_channel_id, []).append(route)
-        self.single_channels: dict[int, tuple[str, str]] = {}
+        self.single_channels: dict[int, tuple[str, ...]] = {}
         self.channel_options: dict[int, ChannelOptions] = {}
         self.glossaries: dict[int, tuple[GlossaryEntry, ...]] = {}
         self.store = store
@@ -1402,7 +1402,7 @@ class ChannelTranslator:
 
     async def translation_context(
         self, channel: discord.abc.Messageable, *, create_threads: bool,
-    ) -> tuple[list[TranslationRoute] | None, tuple[str, str] | None, int]:
+    ) -> tuple[list[TranslationRoute] | None, tuple[str, ...] | None, int]:
         if not isinstance(channel, discord.Thread):
             return self.routes.get(channel.id), self.single_channels.get(channel.id), channel.id
         if channel.type not in (discord.ChannelType.public_thread, discord.ChannelType.news_thread):
@@ -1836,6 +1836,11 @@ class ChannelTranslator:
         source_language: str, target_language: str,
     ) -> None:
         chunks = self.format_local_translation(translated, source_language, target_language)
+        await self.send_local_chunks(message, group_id, chunks)
+
+    async def send_local_chunks(
+        self, message: discord.Message, group_id: int, chunks: list[str],
+    ) -> None:
         async with self.channel_queues.setdefault(message.channel.id, asyncio.Lock()):
             for index, chunk in enumerate(chunks):
                 kwargs: dict[str, object] = {"allowed_mentions": discord.AllowedMentions.none()}
@@ -1983,13 +1988,9 @@ class ChannelTranslator:
                     logger.exception("Translation failed for message %s.", message.id)
                     self.store.forget_group(group_id)
                     return
-                local_text = self.single_channel_translation(content, single_languages, translated)
-                if local_text:
-                    target = self.single_channel_target(single_languages, translated.detected_language)
-                    assert translated.detected_language is not None and target is not None
-                    await self.send_local_translation(
-                        message, group_id, local_text, translated.detected_language, target,
-                    )
+                chunks = self.single_channel_chunks(content, single_languages, translated)
+                if chunks:
+                    await self.send_local_chunks(message, group_id, chunks)
                 return
 
             assert source_routes is not None
@@ -2051,25 +2052,27 @@ class ChannelTranslator:
             self.pending_origins.pop(message.id, None)
 
     @staticmethod
-    def single_channel_target(languages: tuple[str, str], detected_language: str | None) -> str | None:
+    def single_channel_targets(languages: tuple[str, ...], detected_language: str | None) -> list[str]:
         if not detected_language:
-            return None
+            return []
         detected = normalized_language_code(detected_language)
-        first, second = (normalized_language_code(language) for language in languages)
-        if detected == first:
-            return second
-        if detected == second:
-            return first
-        return None
+        normalized = [normalized_language_code(language) for language in languages]
+        if detected not in normalized:
+            return []
+        return [language for language in normalized if language != detected]
 
-    def single_channel_translation(
-        self, content: str, languages: tuple[str, str], translated: TranslatedMessage,
-    ) -> str:
-        target = self.single_channel_target(languages, translated.detected_language)
-        if target is None:
-            return ""
-        text = translated.translations[target]
-        return text if text != content else ""
+    def single_channel_chunks(
+        self, content: str, languages: tuple[str, ...], translated: TranslatedMessage,
+    ) -> list[str]:
+        targets = self.single_channel_targets(languages, translated.detected_language)
+        if not targets or translated.detected_language is None:
+            return []
+        source = normalized_language_code(translated.detected_language).upper()
+        sections = [
+            f"🌐 {source} → {target.upper()}\n{translated.translations[target]}"
+            for target in targets if translated.translations[target] != content
+        ]
+        return split_message("\n\n".join(sections))
 
     async def fetch_channel_message(
         self,
@@ -2283,26 +2286,20 @@ class ChannelTranslator:
         local_copies = [
             copy for copy in copies if copy.channel_id == payload.channel_id and not copy.is_origin
         ]
-        local_text = (
-            self.single_channel_translation(edited_message.content.strip(), single_languages, translated_message)
-            if single_languages is not None
-            else (
-                translated_message.translations[source_key]
-                if translated_message.detected_language
-                and normalized_language_code(translated_message.detected_language) != source_key
-                and translated_message.translations[source_key] != edited_message.content.strip()
-                else ""
-            )
-        )
         if not local_translation:
-            local_text = ""
-        if local_text:
-            target = (
-                self.single_channel_target(single_languages, translated_message.detected_language)
-                if single_languages is not None else source_key
+            chunks = []
+        elif single_languages is not None:
+            chunks = self.single_channel_chunks(
+                edited_message.content.strip(), single_languages, translated_message,
             )
-            assert translated_message.detected_language is not None and target is not None
-            chunks = self.format_local_translation(local_text, translated_message.detected_language, target)
+        elif (
+            translated_message.detected_language
+            and normalized_language_code(translated_message.detected_language) != source_key
+            and translated_message.translations[source_key] != edited_message.content.strip()
+        ):
+            chunks = self.format_local_translation(
+                translated_message.translations[source_key], translated_message.detected_language, source_key,
+            )
         else:
             chunks = []
         async with self.channel_queues.setdefault(payload.channel_id, asyncio.Lock()):
