@@ -1,31 +1,32 @@
 # Discord Translator
 
-Bring multilingual conversations together on Discord. Connect channels, translate
-within one channel, or translate messages privately with Google Gemini or OpenAI.
+Bring multilingual conversations together on Discord. Automatically translate
+across language-specific channels or within a shared channel, keep public-thread
+conversations connected, and translate messages or image text privately on demand.
+Powered by Google Gemini or OpenAI.
 
-[Get started](#get-started) · [Discord commands](#translate-on-demand) ·
+[Features](#what-it-does) · [Get started](#get-started) · [Discord commands](#translate-on-demand) ·
 [Configuration](#configure-translations) · [Troubleshooting](#troubleshooting) ·
 [Full reference](docs/operations.md)
-
-![Admin dashboard showing an example English–German channel group](docs/configuration-ui.png)
-
-*Example data; the dashboard is available in English, German, and Russian.*
 
 ## What it does
 
 | Feature | How it helps |
 | --- | --- |
-| **Channel groups** | Connect two or more channels on the same server and translate conversations between them. |
-| **Single-channel translation** | Translate between two languages in one channel. |
-| **Private translations** | Translate one message or up to 10 messages from a chosen point. |
-| **Glossaries** | Give the model preferred terms for each server and language pair. |
-| **Conversation context** | Use recent same-channel messages and replies to help translate natural Discord and gaming slang. |
+| **Multilingual channel groups** | Connect two or more language-specific channels on the same server so people can converse across them. |
+| **Single-channel translation** | Let people use two languages in one shared channel, with translated replies in the other language. |
+| **Public thread support** | Mirror public-thread conversations across grouped channels; threads in a single-channel setup inherit their parent channel's controls. |
+| **Private message translation** | Translate a selected message or up to 10 messages from a chosen point, visible only to you. |
+| **Image text translation** | Privately translate readable text in an attached image, together with its caption, using the existing **Translate message** action. Requires an opt-in OpenAI image model. |
+| **Conversation context and glossaries** | Use recent messages and replies as context, and provide preferred terms for each server and language pair. |
 | **Conversation sync** | Forward attachments and sync edits, reactions, and deletions; use native replies when possible. |
-| **Public threads** | Mirror conversations across grouped channels. Private threads are ignored. |
-| **Admin dashboard** | Configure channels, languages, per-channel controls, and website access. |
+| **Admin dashboard** | Configure channels, languages, per-channel controls, glossaries, and website access. |
 
-Supported providers: **Google Gemini** and **OpenAI**. Google Cloud Translation
-is not integrated.
+Private threads are not translated.
+
+![Admin dashboard showing an example English–German channel group](docs/configuration-ui.png)
+
+*Example data; the dashboard is available in English, German, and Russian.*
 
 ## Get started
 
@@ -86,9 +87,17 @@ GEMINI_API_KEY=your-google-ai-studio-api-key
 GEMINI_MODEL=gemini-helium
 ```
 
-For OpenAI, set `TRANSLATION_PROVIDER=openai` and fill in `OPENAI_API_KEY` and
-`OPENAI_MODEL` instead. Use a model available to your API key. Existing
-environment variables override `.env`.
+For OpenAI, use a model available to your API key. Set `OPENAI_IMAGE_MODEL` to
+an image-capable model if you also want to translate images:
+
+```dotenv
+TRANSLATION_PROVIDER=openai
+OPENAI_API_KEY=your-openai-api-key
+OPENAI_MODEL=gpt-4o-mini
+OPENAI_IMAGE_MODEL=gpt-4o-mini
+```
+
+Leave `OPENAI_IMAGE_MODEL` blank to disable image translation.
 
 To use the dashboard, also configure Discord OAuth and `ADMIN_WEB_OWNER_ID`;
 register the exact callback URL in Discord. See the
@@ -122,10 +131,7 @@ configured URL, sign in with Discord, and:
 2. Under **Channel groups**, add a group and select at least two channels and
    their languages. Alternatively, use **Single-channel translations**.
 3. Optionally add glossary entries or pause individual channels.
-4. Select **Save settings**. A running bot picks up changes within 20 seconds.
-
-Stop the bot with `Ctrl+C`. For standalone setup, run `python -m web.config_ui`
-instead; stop that process before starting the bot to avoid a port conflict.
+4. Select **Save settings**.
 
 ## Configure translations
 
@@ -137,18 +143,10 @@ instead; stop that process before starting the bot to avoid a port conflict.
 | **Website access** | Let the primary admin grant users access to the selected server. |
 
 Each channel can appear in only one group or single-channel translation.
-Group names start with an ASCII letter and contain only ASCII letters, numbers,
-and underscores. Groups need at least two channels.
-
-**Pause translation** stops new translations to and from that channel.
-**Show local translations in this channel** controls in-channel replies; disabling
-it for a single-channel translation disables that translation.
 
 ![Glossary tab with an example English-to-German term](docs/glossary-ui.png)
 
-Glossary entries are directional and best-effort: `quest → Aufgabe` for English
-to German does not create the reverse rule. Use the same source and target term
-to request that a name remain unchanged. Examples are not added automatically.
+Glossary entries are directional and applied on a best-effort basis.
 
 ## Translate on demand
 
@@ -160,28 +158,15 @@ Open a **message's** context menu in a server:
 | **Apps → Translate from here** | Privately translate the selected message and up to nine newer messages that existed when invoked. |
 | `/translation-language` | Set a preferred language, or use `clear` to return to your Discord language. |
 
-The translation menu labels follow your Discord language when supported,
-falling back to English. The commands use your Discord interaction language unless you set an override.
-They work outside configured translation channels, but not in DMs. For
-**Translate from here**, you and the bot need channel and message-history access;
-empty messages count toward the limit and attachments are not translated.
-For image translation, set `OPENAI_IMAGE_MODEL` with the OpenAI provider. It
-supports one static image attachment up to 10 MB and 20 megapixels per message;
-images are sent to OpenAI only when **Translate message** is invoked. The
-original image is not stored by the bot. **Translate from here** remains text-only.
+These commands work in servers, including outside configured translation channels.
+For image translation, [enable an OpenAI image model](#3-configure-the-bot).
+**Translate message** supports one static PNG, JPEG, or WebP attachment up to
+10 MB and 20 megapixels. **Translate from here** remains text-only.
 
 ## Troubleshooting
 
-| Problem | Try this |
-| --- | --- |
-| No channels in the dashboard | Verify that the bot is on the server and has **View Channel** permission; select **Load Discord channels** again. |
-| Apps commands missing | Restart the updated bot and check startup logs for command-registration errors. Open a message menu in a server; global registration may take time. |
-| Messages are not translated | Check **Message Content Intent**, channel permissions, provider credentials, and bot logs. |
-| Provider returns 401, 404, or 429 | Check the API key, model availability, quota, and billing. Provider retries are bounded. |
-| Dashboard will not start | Check all four OAuth values, the exact redirect URI, and whether the port is already in use. |
-
-For access controls, privacy, retries, deployment, data files, and additional
-troubleshooting, see the **[full reference](docs/operations.md)**.
+For troubleshooting, privacy, deployment, and configuration details, see the
+**[full reference](docs/operations.md)**.
 
 ## Tests
 

@@ -15,6 +15,8 @@
 Copy `.env.example` to `.env`; configure the Discord token and the selected
 provider. The dashboard does not display or edit credentials, models, or the
 database path. Process environment variables take precedence over `.env`.
+Restart the bot after changing environment settings; for systemd, restart its
+service.
 
 | Variable | Purpose |
 | --- | --- |
@@ -69,6 +71,9 @@ Access is based on Discord user IDs, not roles or membership. The **Website
 access** tab saves changes separately from channel and glossary settings.
 Sessions are in memory; restarting the website signs users out.
 
+For standalone setup, run `python -m web.config_ui`. Stop it before starting
+the bot to avoid a port conflict.
+
 ### Expose the website safely
 
 For a Cloudflare Tunnel on the same machine, keep `ADMIN_WEB_HOST=127.0.0.1`
@@ -85,6 +90,9 @@ reach and restrict access with a firewall. If overriding the tunnel's origin
   numbers, or underscores.
 - A group needs at least two channels, all on the selected server.
 - A channel belongs to at most one group or single-channel translation.
+- **Pause translation** stops new translations to and from that channel.
+  **Show local translations in this channel** controls in-channel replies;
+  disabling it for a single-channel translation disables that translation.
 - Search the language picker by German, English, or Russian name, or by code.
 - The integrated dashboard uses the running bot's Discord connection. **Load
   Discord channels** opens a separate temporary connection to refresh the list.
@@ -190,6 +198,7 @@ requests are in memory and are lost on restart.
 | Missing channel | Bot invitation and **View Channel** permission; then refresh channels. Previously saved but invisible channels remain marked. |
 | Missing Apps commands | Start the updated bot and check logs for registration errors. Open a message context menu in a server; global registration may take time. |
 | No message text | Enable **Message Content Intent** and verify channel permissions. |
+| Image-only message says it has no text to translate | Check that the running bot uses the OpenAI provider and has `OPENAI_IMAGE_MODEL` set. Confirm the image is an attachment, not a link or embed. |
 | Gemini 404 | Model ID, API version support, and availability to the key. Environment variables override `.env`. |
 | Gemini 503 | The service is unavailable. Retries and the optional fallback can still fail. |
 | Gemini 429 | The project's quota and rate limits. Provider retries differ from the Discord queue. |
