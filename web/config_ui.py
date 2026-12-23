@@ -51,7 +51,7 @@ DISCORD_OAUTH_SETTINGS = (
 POPULAR_LANGUAGE_CODES = (
     "en", "zh", "hi", "es", "fr", "ar", "bn", "pt", "ru", "ur",
     "id", "de", "ja", "mr", "te", "tr", "ta", "vi", "ko", "it",
-    "fa", "th", "gu", "pl", "uk", "nl", "ro", "sw", "pa", "yue",
+    "fa", "th", "gu", "pl", "uk", "nl", "ro", "sw", "pa", "yue", "el",
 )
 
 
@@ -283,7 +283,9 @@ def available_languages() -> list[dict]:
         names = {"en": language.name}
         names.update({locale: translation.gettext(language.name)
                       for locale, translation in translations.items()})
-        languages.append({"code": code, "name": language.name, "localized": names["de"], "names": names})
+        if code == "el":
+            names = {"en": "Greek", "de": "Griechisch", "ru": "греческий"}
+        languages.append({"code": code, "name": names["en"], "localized": names["de"], "names": names})
     return sorted(
         languages,
         key=lambda language: language["localized"].casefold(),

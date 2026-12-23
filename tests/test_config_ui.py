@@ -67,7 +67,7 @@ class DashboardBrowserTests(unittest.TestCase):
         const privateSettings = {users: [], enabled: false};
         const accessSettings = {users: []};
         let savedSettings = null;
-        const languageNames = {en: "English", de: "German", fr: "French", es: "Spanish", it: "Italian"};
+        const languageNames = {en: "English", de: "German", fr: "French", es: "Spanish", el: "Greek"};
         window.fetch = async (path, options = {}) => {
           if (path === "/api/private-translation-users" && location.search === "?not-owner")
             return new Response("{}", {status: 403});
@@ -147,7 +147,7 @@ class DashboardBrowserTests(unittest.TestCase):
           if (single.querySelectorAll(".single-language").length !== 3) {
             document.body.dataset.testResult = "languages-load-failed"; return;
           }
-          for (const code of ["es", "it"]) {
+          for (const code of ["es", "el"]) {
             addLanguage.click();
             const picker = [...single.querySelectorAll(".single-language")].at(-1);
             picker.querySelector('[role="combobox"]').click();
@@ -161,7 +161,7 @@ class DashboardBrowserTests(unittest.TestCase):
           document.querySelector("#form").requestSubmit();
           for (let i = 0; i < 100 && !savedSettings; i++)
             await new Promise(resolve => setTimeout(resolve, 10));
-          if (savedSettings?.single_channels[0].languages.join(",") !== "en,de,fr,es,it") {
+          if (savedSettings?.single_channels[0].languages.join(",") !== "en,de,fr,es,el") {
             document.body.dataset.testResult = "language-save-failed"; return;
           }
           single.querySelector(".remove-single-language").click();
@@ -381,7 +381,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_language_list_includes_names_and_codes(self) -> None:
         languages = {language["code"]: language for language in available_languages()}
-        self.assertEqual(len(languages), 30)
+        self.assertEqual(len(languages), 31)
         self.assertEqual(languages["de"]["localized"], "Deutsch")
         self.assertEqual(languages["en"]["name"], "English")
         self.assertEqual(languages["de"]["names"], {
@@ -389,6 +389,9 @@ class ConfigTests(unittest.TestCase):
         })
         self.assertTrue(all(set(language["names"]) == {"de", "en", "ru"} for language in languages.values()))
         self.assertEqual(languages["yue"]["name"], "Yue Chinese")
+        self.assertEqual(languages["el"]["names"], {
+            "de": "Griechisch", "en": "Greek", "ru": "греческий",
+        })
         self.assertNotIn("eo", languages)
 
     def test_existing_language_outside_list_remains_configured(self) -> None:
@@ -1450,7 +1453,7 @@ class ServerScopeTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/settings", "helper", "1")[1]["single_channels"],
                          first["single_channels"])
 
-        multi = {"groups": [], "single_channels": [{"id": "10", "languages": ["en", "de", "fr", "es", "it"]}]}
+        multi = {"groups": [], "single_channels": [{"id": "10", "languages": ["en", "de", "fr", "es", "el"]}]}
         self.assertEqual(self.request("POST", "/api/settings", "helper", "1", multi)[0], 200)
         self.assertEqual(self.request("GET", "/api/settings", "helper", "1")[1]["single_channels"],
                          multi["single_channels"])

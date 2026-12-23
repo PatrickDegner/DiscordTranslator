@@ -819,6 +819,11 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.channels[30].sent[0].content, "Hello")
         self.assertEqual(requested, [["de", "en"]])
 
+    async def test_channel_group_translates_to_greek(self) -> None:
+        translator, client, _ = self.make_translator(channels=[(10, "en"), (20, "el")])
+        await translator.on_message(make_source_message(client.channels[10], content="Hello"))
+        self.assertEqual(client.channels[20].sent[0].content, "en>el:Hello")
+
     async def test_single_channel_translates_both_directions_and_tracks_edits(self) -> None:
         calls = []
 
@@ -895,22 +900,25 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
 
             def translate_many(self, segments, targets):
                 text = segments[0]
-                detected = {"Hello": "en", "Hallo": "de", "Hola": "es"}.get(text)
+                detected = {"Hello": "en", "Hallo": "de", "Γεια": "el", "Hola": "es"}.get(text)
                 return TranslationBatch(detected, {language: [f"{language}:{text}"] for language in targets})
 
         translator, client, store = self.make_translator(translator_factory=DetectingTranslator)
         translator.routes.clear()
-        translator.single_channels = {10: ("en", "de", "fr")}
+        translator.single_channels = {10: ("en", "de", "fr", "el")}
         source = make_source_message(client.channels[10], content="Hello")
         await translator.on_message(source)
         self.assertEqual(len(client.channels[10].sent), 1)
         local = client.channels[10].sent[0]
-        self.assertEqual(local.content, "🌐 EN → DE\nde:Hello\n\n🌐 EN → FR\nfr:Hello")
+        self.assertEqual(local.content, "🌐 EN → DE\nde:Hello\n\n🌐 EN → FR\nfr:Hello\n\n🌐 EN → EL\nel:Hello")
         self.assertIs(local.send_kwargs["reference"], source)
         payload = SimpleNamespace(message_id=source.id, channel_id=10)
         source.content = "Hallo"
         await translator.on_raw_message_edit(payload)
-        self.assertEqual(local.content, "🌐 DE → EN\nen:Hallo\n\n🌐 DE → FR\nfr:Hallo")
+        self.assertEqual(local.content, "🌐 DE → EN\nen:Hallo\n\n🌐 DE → FR\nfr:Hallo\n\n🌐 DE → EL\nel:Hallo")
+        source.content = "Γεια"
+        await translator.on_raw_message_edit(payload)
+        self.assertEqual(local.content, "🌐 EL → EN\nen:Γεια\n\n🌐 EL → DE\nde:Γεια\n\n🌐 EL → FR\nfr:Γεια")
         source.content = "Hola"
         await translator.on_raw_message_edit(payload)
         self.assertTrue(local.deleted)
@@ -3015,8 +3023,15 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
             self.assertIn("Hallo", interaction.followup.send.await_args.args[0])
 
+            for value in ("Greek", "el", "ell"):
+                await language.callback(interaction, value)
+                self.assertEqual(store.user_language(42), "el")
+            translator.translate_message.reset_mock()
+            await translate.callback(interaction, message)
+            translator.translate_message.assert_awaited_once_with("Hello", "el", ["el"], glossary=())
+
             await language.callback(interaction, "not-a-language")
-            self.assertEqual(store.user_language(42), "de")
+            self.assertEqual(store.user_language(42), "el")
             await language.callback(interaction, "clear")
             self.assertIsNone(store.user_language(42))
             translator.translate_message.reset_mock()
