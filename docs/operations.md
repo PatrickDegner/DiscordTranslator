@@ -25,6 +25,7 @@ database path. Process environment variables take precedence over `.env`.
 | `GEMINI_FALLBACK_MODEL` | Optional different Gemini model for repeated HTTP 503s. |
 | `OPENAI_API_KEY` | OpenAI API key, required for OpenAI. |
 | `OPENAI_MODEL` | OpenAI chat model; defaults to `gpt-4o-mini`. |
+| `OPENAI_IMAGE_MODEL` | Optional OpenAI vision model for image translation. Blank disables image processing. |
 | `MESSAGE_STORE_PATH` | SQLite path; defaults to `translator_state.sqlite3`. |
 | `DISCORD_OAUTH_CLIENT_ID` | Discord application ID for the dashboard. |
 | `DISCORD_OAUTH_CLIENT_SECRET` | Discord OAuth client secret. |
@@ -36,6 +37,9 @@ database path. Process environment variables take precedence over `.env`.
 Choose models available to your API key from the [Gemini model list](https://ai.google.dev/gemini-api/docs/models)
 or [OpenAI model list](https://platform.openai.com/docs/models). A configured
 Gemini fallback must differ from the primary model and be available to the same key.
+`OPENAI_IMAGE_MODEL` requires `TRANSLATION_PROVIDER=openai` and the OpenAI API
+key. It enables image handling through the existing **Translate message** action;
+it does not add another Apps menu command.
 
 ### Enable the dashboard
 
@@ -143,8 +147,14 @@ translation commands do not include conversation context.
 - **Translate message** translates the selected message; **Translate from
   here** includes that message and up to nine newer messages existing when the
   command was invoked, in chronological order.
+- If `OPENAI_IMAGE_MODEL` is configured, **Translate message** also translates
+  caption text and readable text in one PNG, JPEG, or WebP attachment. Images
+  must be static, at most 10 MB, and 20 megapixels. The bot downloads the image
+  in memory and sends it to OpenAI only when requested; it does not store the image.
+  Multiple images, other image formats, and image links are not supported.
 - Only the requester sees the result. Empty messages count toward the limit;
-  attachments are not translated. Each text message can cause a separate request.
+  attachments are not translated by **Translate from here**. Each text message
+  can cause a separate request.
 - Requester and bot need view and history permissions for **Translate from here**.
   Translation can stop early if the private interaction expires.
 - The saved `/translation-language` override takes precedence over Discord's

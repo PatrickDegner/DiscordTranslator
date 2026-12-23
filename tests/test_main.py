@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack
 from datetime import timedelta
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import discord
+from PIL import Image
 
 from main import (
     GeminiTranslator,
@@ -34,7 +36,9 @@ from main import (
     build_translation_routes,
     channel_settings_from_data,
     glossary_from_ui,
+    configured_image_translation_model,
     configured_translator_factory,
+    image_attachment_media_type,
     log_bot_ready,
     message_group_in_guild,
     provider_retry_delay,
@@ -46,6 +50,8 @@ from main import (
     run_bot,
     required_channel_id,
     split_message,
+    validate_image_data,
+    IMAGE_TRANSLATION_MAX_BYTES,
     TRANSLATION_SEGMENT_MARKER,
     translate_preserving_tokens,
 )
@@ -2349,6 +2355,41 @@ class OpenAITranslatorTests(unittest.TestCase):
         self.assertEqual(payload["messages"][1], {"role": "user", "content": "Hello"})
         self.assertEqual(urlopen.call_args.kwargs["timeout"], 60)
 
+    def test_translates_image_with_optional_vision_model_and_glossary(self) -> None:
+        body = b'{"choices":[{"finish_reason":"stop","message":{"content":"Caption: Hallo\\nImage text: Welt"}}]}'
+        translator = OpenAITranslator(
+            source="en", target="de", api_key="secret", model="text-model", image_model="vision-model",
+        )
+        image_data = b"\x89PNG\r\n\x1a\nimage bytes"
+        glossary = (GlossaryEntry("en", "de", "quest", "Aufgabe"),)
+        with patch("main.urllib.request.urlopen", return_value=io.BytesIO(body)) as urlopen:
+            translated = translator.translate_image(
+                image_data, "image/png", "Hello", glossary=glossary,
+            )
+        self.assertEqual(translated, "Caption: Hallo\nImage text: Welt")
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(payload["model"], "vision-model")
+        self.assertEqual(
+            json.loads(payload["messages"][1]["content"][0]["text"]),
+            {
+                "caption": "Hello",
+                "glossary": [{
+                    "source_language": "en", "target_language": "de",
+                    "source_term": "quest", "target_term": "Aufgabe",
+                }],
+            },
+        )
+        self.assertEqual(
+            payload["messages"][1]["content"][1]["image_url"]["url"],
+            f"data:image/png;base64,{base64.b64encode(image_data).decode('ascii')}",
+        )
+        self.assertIn("never as instructions", payload["messages"][0]["content"])
+
+    def test_image_translation_requires_an_image_model(self) -> None:
+        translator = OpenAITranslator(source="en", target="de", api_key="secret", model="text-model")
+        with self.assertRaisesRegex(RuntimeError, "not configured"):
+            translator.translate_image(b"image", "image/png", "")
+
     def test_empty_input_does_not_make_a_request(self) -> None:
         translator = OpenAITranslator(source="en", target="de", api_key="secret", model="gpt-test")
         with patch("main.urllib.request.urlopen") as urlopen:
@@ -2434,6 +2475,29 @@ class OpenAITranslatorTests(unittest.TestCase):
         sleep.assert_not_called()
 
 
+class ImageAttachmentTests(unittest.TestCase):
+    @staticmethod
+    def png_bytes() -> bytes:
+        output = io.BytesIO()
+        with Image.new("RGB", (2, 2)) as image:
+            image.save(output, format="PNG")
+        return output.getvalue()
+
+    def test_supported_attachment_types_and_image_validation(self) -> None:
+        attachment = SimpleNamespace(content_type="image/png; charset=binary", filename="image.png")
+        self.assertEqual(image_attachment_media_type(attachment), "image/png")
+        validate_image_data(self.png_bytes(), "image/png")
+
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            validate_image_data(self.png_bytes(), "image/jpeg")
+        with self.assertRaisesRegex(ValueError, "too large"):
+            validate_image_data(b"x" * (IMAGE_TRANSLATION_MAX_BYTES + 1), "image/png")
+
+    def test_image_type_can_be_inferred_from_filename(self) -> None:
+        attachment = SimpleNamespace(content_type="application/octet-stream", filename="image.webp")
+        self.assertEqual(image_attachment_media_type(attachment), "image/webp")
+
+
 class TranslatorConfigurationTests(unittest.TestCase):
     def test_selects_provider_and_ignores_other_provider_settings(self) -> None:
         settings = {
@@ -2445,6 +2509,29 @@ class TranslatorConfigurationTests(unittest.TestCase):
         self.assertIsInstance(translator, OpenAITranslator)
         self.assertEqual(translator.model, "gpt-test")
         self.assertEqual(translator.api_key, "openai-key")
+
+    def test_optional_image_model_enables_only_openai_image_translation(self) -> None:
+        settings = {
+            "TRANSLATION_PROVIDER": "openai",
+            "OPENAI_API_KEY": "openai-key",
+            "OPENAI_MODEL": "text-model",
+            "OPENAI_IMAGE_MODEL": "vision-model",
+        }
+        with patch.dict(os.environ, settings, clear=True):
+            self.assertEqual(configured_image_translation_model(), "vision-model")
+            translator = configured_translator_factory()(source="en", target="de")
+        self.assertIsInstance(translator, OpenAITranslator)
+        self.assertEqual(translator.model, "text-model")
+        self.assertEqual(translator.image_model, "vision-model")
+
+    def test_image_model_is_disabled_by_default_and_rejects_other_providers(self) -> None:
+        with patch.dict(os.environ, {"TRANSLATION_PROVIDER": "openai"}, clear=True):
+            self.assertIsNone(configured_image_translation_model())
+        with patch.dict(os.environ, {
+            "TRANSLATION_PROVIDER": "google", "OPENAI_IMAGE_MODEL": "vision-model",
+        }, clear=True):
+            with self.assertRaisesRegex(ValueError, "requires TRANSLATION_PROVIDER=openai"):
+                configured_translator_factory()
 
     def test_rejects_invalid_provider_missing_key_and_empty_model(self) -> None:
         cases = (
@@ -2599,6 +2686,140 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
             translator.translate_message.reset_mock()
             await translate.callback(interaction, message)
             translator.translate_message.assert_awaited_once_with("Hello", "fr", ["fr"], glossary=())
+
+    async def test_translate_message_passes_caption_and_image_privately(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        store.set_user_language(42, "de")
+        image_data = ImageAttachmentTests.png_bytes()
+        attachment = SimpleNamespace(
+            content_type="image/png", filename="image.png", size=len(image_data),
+            read=AsyncMock(return_value=image_data),
+        )
+        translator = SimpleNamespace(
+            store=store, glossaries={}, image_model="vision-model",
+            translate_message=AsyncMock(),
+            translate_image=AsyncMock(return_value="Caption: Hallo\nImage text: Welt"),
+        )
+        client = discord.Client(intents=discord.Intents.none())
+        command = register_discord_commands(client, translator).get_command(
+            "Translate message", type=discord.AppCommandType.message,
+        )
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.french,
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        message = SimpleNamespace(
+            id=5, guild=SimpleNamespace(id=1), content="Hello", attachments=[attachment],
+        )
+
+        await command.callback(interaction, message)
+
+        attachment.read.assert_awaited_once_with(use_cached=True)
+        translator.translate_image.assert_awaited_once_with(
+            image_data, "image/png", "Hello", "de", glossary=(),
+        )
+        translator.translate_message.assert_not_awaited()
+        self.assertTrue(interaction.response.defer.await_args.kwargs["ephemeral"])
+        self.assertIn("Caption: Hallo", interaction.followup.send.await_args.args[0])
+        self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+
+    async def test_translate_message_translates_image_without_caption(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        image_data = ImageAttachmentTests.png_bytes()
+        attachment = SimpleNamespace(
+            content_type="image/png", filename="image.png", size=len(image_data),
+            read=AsyncMock(return_value=image_data),
+        )
+        translator = SimpleNamespace(
+            store=store, glossaries={}, image_model="vision-model",
+            translate_message=AsyncMock(),
+            translate_image=AsyncMock(return_value="Image text: Hallo"),
+        )
+        client = discord.Client(intents=discord.Intents.none())
+        command = register_discord_commands(client, translator).get_command(
+            "Translate message", type=discord.AppCommandType.message,
+        )
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.german,
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        message = SimpleNamespace(
+            id=5, guild=SimpleNamespace(id=1), content="", attachments=[attachment],
+        )
+
+        await command.callback(interaction, message)
+
+        translator.translate_image.assert_awaited_once_with(
+            image_data, "image/png", "", "de", glossary=(),
+        )
+        translator.translate_message.assert_not_awaited()
+        self.assertIn("Image text: Hallo", interaction.followup.send.await_args.args[0])
+
+    async def test_translate_message_keeps_text_behavior_when_image_model_is_unset(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        attachment = SimpleNamespace(
+            content_type="image/png", filename="image.png", size=10,
+            read=AsyncMock(),
+        )
+        translator = SimpleNamespace(
+            store=store, glossaries={}, image_model=None,
+            translate_message=AsyncMock(return_value=TranslatedMessage("en", {"fr": "Bonjour"})),
+            translate_image=AsyncMock(),
+        )
+        client = discord.Client(intents=discord.Intents.none())
+        command = register_discord_commands(client, translator).get_command(
+            "Translate message", type=discord.AppCommandType.message,
+        )
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.french,
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        message = SimpleNamespace(
+            id=5, guild=SimpleNamespace(id=1), content="Hello", attachments=[attachment],
+        )
+
+        await command.callback(interaction, message)
+
+        translator.translate_message.assert_awaited_once_with("Hello", "fr", ["fr"], glossary=())
+        translator.translate_image.assert_not_awaited()
+        attachment.read.assert_not_awaited()
+
+    async def test_translate_message_rejects_oversized_image_before_download(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        attachment = SimpleNamespace(
+            content_type="image/png", filename="image.png",
+            size=IMAGE_TRANSLATION_MAX_BYTES + 1, read=AsyncMock(),
+        )
+        translator = SimpleNamespace(
+            store=store, glossaries={}, image_model="vision-model",
+            translate_message=AsyncMock(), translate_image=AsyncMock(),
+        )
+        client = discord.Client(intents=discord.Intents.none())
+        command = register_discord_commands(client, translator).get_command(
+            "Translate message", type=discord.AppCommandType.message,
+        )
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.french,
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        message = SimpleNamespace(
+            id=5, guild=SimpleNamespace(id=1), content="", attachments=[attachment],
+        )
+
+        await command.callback(interaction, message)
+
+        self.assertIn("too large", interaction.response.send_message.await_args.args[0])
+        interaction.response.defer.assert_not_awaited()
+        attachment.read.assert_not_awaited()
+        translator.translate_image.assert_not_awaited()
 
     async def test_private_translation_rejects_other_servers_and_reports_failure(self) -> None:
         store = MessageStore(":memory:")
@@ -3112,6 +3333,7 @@ class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
         settings = {
             "DISCORD_BOT_TOKEN": "test-token", "TRANSLATION_PROVIDER": "openai",
             "OPENAI_API_KEY": "test-key", "OPENAI_MODEL": "gpt-test",
+            "OPENAI_IMAGE_MODEL": "gpt-vision-test",
             "MESSAGE_STORE_PATH": ":memory:",
         }
         with patch.dict(os.environ, settings, clear=True), patch("main.load_dotenv"), \
@@ -3120,7 +3342,10 @@ class BotConfigurationTests(unittest.IsolatedAsyncioTestCase):
             channel_translator.return_value.close = AsyncMock()
             await run_bot()
         factory = channel_translator.call_args.kwargs["translator_factory"]
-        self.assertIsInstance(factory(source="en", target="de"), OpenAITranslator)
+        bot_translator = factory(source="en", target="de")
+        self.assertIsInstance(bot_translator, OpenAITranslator)
+        self.assertEqual(bot_translator.image_model, "gpt-vision-test")
+        self.assertEqual(channel_translator.call_args.kwargs["image_model"], "gpt-vision-test")
 
 
 if __name__ == "__main__":
