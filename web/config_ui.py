@@ -24,7 +24,7 @@ from dotenv import dotenv_values
 
 from main import (
     channel_groups_from_ui, channel_settings_from_data, glossary_from_ui,
-    read_private_translation_users, single_channels_from_ui,
+    read_private_translation_settings, single_channels_from_ui,
 )
 
 
@@ -61,7 +61,7 @@ def read_settings(path: Path) -> dict[str, str]:
 
 def effective_web_settings(path: Path) -> dict[str, str]:
     settings = read_settings(path)
-    for key in (*DISCORD_OAUTH_SETTINGS, "ADMIN_WEB_HOST", "ADMIN_WEB_PORT"):
+    for key in (*DISCORD_OAUTH_SETTINGS, "ADMIN_WEB_HOST", "ADMIN_WEB_PORT", "PRIVATE_TRANSLATION_ENABLED"):
         if key in os.environ:
             settings[key] = os.environ[key]
     return settings
@@ -679,8 +679,10 @@ class ConfigHandler(BaseHTTPRequestHandler):
                         self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
                         return
                     with self.server.auth_lock:
-                        users = read_private_translation_users(self.server.private_translation_users_path)
-                    self.send_json(200, {"users": [
+                        enabled, users = read_private_translation_settings(self.server.private_translation_users_path)
+                    self.send_json(200, {"enabled": (
+                        enabled if enabled is not None else self.server.private_translation_default_enabled
+                    ), "users": [
                         {"id": user_id, "name": name}
                         for user_id, name in sorted(users.items(), key=lambda entry: int(entry[0]))
                     ]})
@@ -846,7 +848,17 @@ class ConfigHandler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError("Die Nutzerliste muss gültige Discord-Benutzer-IDs enthalten.")
-            users = normalize_admin_web_users(data.get("users"), self.server.owner_id)
+            if path == "/api/private-translation-users":
+                if not data or any(key not in ("users", "enabled") for key in data):
+                    raise ValueError("Invalid private translation settings.")
+                if "enabled" in data and not isinstance(data["enabled"], bool):
+                    raise ValueError("Invalid private translation settings.")
+                users = (
+                    normalize_admin_web_users(data["users"], self.server.owner_id)
+                    if "users" in data else None
+                )
+            else:
+                users = normalize_admin_web_users(data.get("users"), self.server.owner_id)
             with self.server.auth_lock:
                 session = self.server.sessions.get(self.cookie(ADMIN_SESSION_COOKIE))
                 if not session or session[1] <= time.monotonic() or not hmac.compare_digest(
@@ -855,11 +867,21 @@ class ConfigHandler(BaseHTTPRequestHandler):
                     self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
                     return
                 if path == "/api/private-translation-users":
-                    atomic_write_json(self.server.private_translation_users_path, {
+                    enabled, saved_users = read_private_translation_settings(self.server.private_translation_users_path)
+                    if users is None:
+                        users = saved_users
+                    if "enabled" in data:
+                        enabled = data["enabled"]
+                    private_settings: dict[str, object] = {
                         "users": [{"id": user_id, "name": name} for user_id, name in sorted(
                             users.items(), key=lambda entry: int(entry[0]),
                         )],
-                    }, ".translator-private-users-")
+                    }
+                    if enabled is not None:
+                        private_settings["enabled"] = enabled
+                    atomic_write_json(
+                        self.server.private_translation_users_path, private_settings, ".translator-private-users-",
+                    )
                 else:
                     if not self.server_session_valid_locked(server_id):
                         self.send_json(403, {"error": "Kein Zugriff auf diesen Discord-Server."})
@@ -887,15 +909,17 @@ class ConfigHandler(BaseHTTPRequestHandler):
         except RuntimeError as exc:
             self.send_json(502, {"error": str(exc)})
             return
-        self.send_json(
-            200,
-            {
-                "users": [
-                    {"id": user_id, "name": name}
-                    for user_id, name in sorted(users.items(), key=lambda entry: int(entry[0]))
-                ]
-            },
-        )
+        response: dict[str, object] = {
+            "users": [
+                {"id": user_id, "name": name}
+                for user_id, name in sorted(users.items(), key=lambda entry: int(entry[0]))
+            ]
+        }
+        if path == "/api/private-translation-users":
+            response["enabled"] = (
+                enabled if enabled is not None else self.server.private_translation_default_enabled
+            )
+        self.send_json(200, response)
 
 
 class ConfigServer(ThreadingHTTPServer):
@@ -982,6 +1006,7 @@ class ConfigServer(ThreadingHTTPServer):
         self.channels_path = env_path.with_name("settings.json")
         self.server_access_path = server_access_path
         self.private_translation_users_path = env_path.with_name(PRIVATE_TRANSLATION_USERS_FILENAME)
+        self.private_translation_default_enabled = settings.get("PRIVATE_TRANSLATION_ENABLED", "").strip().lower() == "true"
         self.oauth_client_id = client_id
         self.oauth_client_secret = oauth_values["DISCORD_OAUTH_CLIENT_SECRET"]
         self.redirect_uri = redirect_uri
