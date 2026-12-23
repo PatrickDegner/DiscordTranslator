@@ -2511,14 +2511,17 @@ def validate_image_data(image_data: bytes, media_type: str) -> None:
         raise ValueError("The attachment is not a valid PNG, JPEG, or WebP image.") from exc
 
 
-def read_private_translation_users(path: Path) -> dict[str, str]:
+def read_private_translation_settings(path: Path) -> tuple[bool | None, dict[str, str]]:
     if not path.exists():
-        return {}
+        return None, {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("Invalid private translation access list.") from exc
     if not isinstance(data, dict) or not isinstance(data.get("users"), list):
+        raise ValueError("Invalid private translation access list.")
+    enabled = data.get("enabled")
+    if "enabled" in data and not isinstance(enabled, bool):
         raise ValueError("Invalid private translation access list.")
     users: dict[str, str] = {}
     for entry in data["users"]:
@@ -2532,7 +2535,7 @@ def read_private_translation_users(path: Path) -> dict[str, str]:
         ):
             raise ValueError("Invalid private translation access list.")
         users[user_id] = name
-    return users
+    return enabled, users
 
 
 def register_discord_commands(
@@ -2549,11 +2552,16 @@ def register_discord_commands(
             )
             return False
         try:
-            users = read_private_translation_users(PRIVATE_TRANSLATION_USERS_PATH)
+            enabled, users = read_private_translation_settings(PRIVATE_TRANSLATION_USERS_PATH)
         except ValueError:
             logger.exception("Could not read the private translation access list.")
             await interaction.response.send_message(
                 "Could not check private translation access. Please try again later.", ephemeral=True,
+            )
+            return False
+        if enabled is False:
+            await interaction.response.send_message(
+                "You are not authorized to use private translation.", ephemeral=True,
             )
             return False
         owner_id = os.getenv("ADMIN_WEB_OWNER_ID", "").strip()
@@ -2851,12 +2859,18 @@ async def run_bot(discovery_server: DiscoveryServer | None = None) -> None:
     user_install_setting = os.getenv("PRIVATE_TRANSLATION_ENABLED", "").strip().lower()
     if user_install_setting not in ("", "false", "true"):
         raise ValueError("PRIVATE_TRANSLATION_ENABLED must be true or false.")
+    try:
+        saved_enabled, _ = read_private_translation_settings(PRIVATE_TRANSLATION_USERS_PATH)
+    except ValueError:
+        logger.exception("Could not read the private translation access list; private translation is disabled.")
+        saved_enabled = False
+    user_install_enabled = saved_enabled if saved_enabled is not None else user_install_setting == "true"
     owner_id = os.getenv("ADMIN_WEB_OWNER_ID", "").strip()
-    if user_install_setting == "true" and (
+    if user_install_enabled and (
         not owner_id.isascii() or not owner_id.isdecimal()
         or len(owner_id) > 20 or int(owner_id) <= 0 or str(int(owner_id)) != owner_id
     ):
-        raise ValueError("PRIVATE_TRANSLATION_ENABLED requires a valid ADMIN_WEB_OWNER_ID.")
+        raise ValueError("Private translation requires a valid ADMIN_WEB_OWNER_ID.")
     translator_factory = configured_translator_factory()
     image_model = configured_image_translation_model()
     channel_settings = load_channel_settings(CHANNEL_SETTINGS_PATH)
@@ -2877,7 +2891,7 @@ async def run_bot(discovery_server: DiscoveryServer | None = None) -> None:
         translator_factory=translator_factory,
         image_model=image_model,
     )
-    commands = register_discord_commands(client, translator, user_install_enabled=user_install_setting == "true")
+    commands = register_discord_commands(client, translator, user_install_enabled=user_install_enabled)
     commands_synced = False
     translator.routes.clear()
     settings_file_seen = CHANNEL_SETTINGS_PATH.exists()

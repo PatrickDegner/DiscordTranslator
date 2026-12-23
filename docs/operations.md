@@ -29,7 +29,7 @@ service.
 | `OPENAI_API_KEY` | OpenAI API key, required for OpenAI. |
 | `OPENAI_MODEL` | OpenAI chat model; defaults to `gpt-4o-mini`. |
 | `OPENAI_IMAGE_MODEL` | Optional OpenAI vision model for image translation. Blank disables image processing. |
-| `PRIVATE_TRANSLATION_ENABLED` | Set to `true` to enable approved user-installed app commands; defaults to `false`. |
+| `PRIVATE_TRANSLATION_ENABLED` | Legacy default for private-chat translation (`true` or `false`); overridden by a saved global dashboard setting. |
 | `MESSAGE_STORE_PATH` | SQLite path; defaults to `translator_state.sqlite3`. |
 | `DISCORD_OAUTH_CLIENT_ID` | Discord application ID for the dashboard. |
 | `DISCORD_OAUTH_CLIENT_SECRET` | Discord OAuth client secret. |
@@ -182,11 +182,11 @@ translation commands do not include conversation context.
 1. In the Discord Developer Portal's **Installation** settings, enable
    **User Install**, add the `applications.commands` scope, and keep the
    existing **Guild Install** settings.
-2. Set `PRIVATE_TRANSLATION_ENABLED=true` and a valid `ADMIN_WEB_OWNER_ID`
-   in the bot's environment, then restart it.
+2. Set a valid `ADMIN_WEB_OWNER_ID`, then enable private-chat translation in
+   the dashboard's **Global settings** and restart the bot.
 3. Use the app's installation link and choose **Add to my apps**. Each
    approved user must install it to their own account.
-4. As the primary admin, open the dashboard's **Access** tab and add the
+4. As the primary admin, open **Global settings** and add the
    Discord IDs of users allowed to use private-chat translation. The primary
    admin is automatically allowed. Adding or removing someone takes effect on
    their next request and does not grant dashboard access.
@@ -198,6 +198,14 @@ The approval list is global, not per server. It also applies when the app is
 used through a user install in a server where the bot is not installed.
 Existing server-installed commands continue to work for server users without
 this approval. **Translate from here** remains server-only.
+
+Global settings are stored alongside the approval list in
+`private_translation_users.json`. Existing lists remain valid. Until the
+enablement setting is saved in the dashboard, `PRIVATE_TRANSLATION_ENABLED`
+provides its default (false when unset); afterward the saved value takes
+precedence. Restart the bot after changing enablement to update Discord command
+registration. Disabling immediately blocks new private requests, even before
+restart; already running requests can finish.
 
 Only the selected message and, if enabled, its image are sent to the configured
 provider; private-chat history is not fetched. Text translation results may be

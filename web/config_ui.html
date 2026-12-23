@@ -31,6 +31,10 @@
     .topbar button { margin: 0; }
     .topbar-controls { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; }
     .topbar-controls select { width: auto; }
+    dialog { width: min(42rem, calc(100% - 2rem)); max-height: 85vh; overflow-y: auto; color: inherit; background: #1b2030; border: 1px solid #49536e; border-radius: 16px; padding: 1.5rem; }
+    dialog::backdrop { background: #090c14bb; }
+    .checkbox-label { display: flex; align-items: center; gap: .6rem; }
+    .checkbox-label input { width: auto; }
     .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
     .tabs { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1.5rem; }
     .tabs button { margin: 0; background: #2a3247; border-color: #46516d; }
@@ -80,9 +84,39 @@
       <select id="ui-language" data-language-selector data-i18n-aria-label="uiLanguage" aria-label="Website-Sprache">
         <option value="de">Deutsch</option><option value="en">English</option><option value="ru">Русский</option>
       </select>
+      <button type="button" class="secondary" id="global-settings" data-i18n="globalSettings" hidden>Globale Einstellungen</button>
       <button type="button" class="secondary" id="logout" data-i18n="logout">Abmelden</button>
     </div>
   </header>
+  <dialog id="global-settings-dialog" aria-labelledby="global-settings-title">
+    <h2 id="global-settings-title" data-i18n="globalSettings">Globale Einstellungen</h2>
+    <div id="private-user-panel">
+      <h3 data-i18n="privateAccessTitle">Privatnachrichten-Übersetzung</h3>
+      <p data-i18n="privateAccessHelp">Der Hauptadmin und die hier freigeschalteten Benutzer dürfen private Nachrichten übersetzen. Diese Freigabe gilt serverübergreifend.</p>
+      <form id="private-enabled-form">
+        <label class="checkbox-label">
+          <input type="checkbox" id="private-enabled">
+          <span data-i18n="privateEnabled">Privatnachrichten-Übersetzung aktivieren</span>
+        </label>
+        <p data-i18n="privateRestart">Zum Aktivieren oder Deaktivieren der Discord-Befehle den Bot neu starten. Das Deaktivieren sperrt neue private Anfragen sofort.</p>
+        <button type="submit" class="secondary" data-i18n="saveSettings">Einstellungen speichern</button>
+      </form>
+      <form id="private-user-form">
+        <div class="row">
+          <label><span data-i18n="userId">Discord-Benutzer-ID</span>
+            <input id="private-user-id" inputmode="numeric" pattern="[0-9]+" maxlength="20" autocomplete="off" required>
+          </label>
+          <label><span data-i18n="userName">Bezeichnung (optional)</span>
+            <input id="private-user-name" maxlength="80" autocomplete="off">
+          </label>
+        </div>
+        <button type="submit" class="secondary" data-i18n="addAccess">Zugriff hinzufügen</button>
+      </form>
+      <div id="private-user-list" aria-live="polite"></div>
+      <p id="private-user-status" role="status" aria-live="polite"></p>
+    </div>
+    <button type="button" class="secondary" id="close-global-settings" data-i18n="close">Schließen</button>
+  </dialog>
   <main>
   <div class="page-heading">
     <span class="eyebrow" data-i18n="eyebrow">Übersetzung verwalten</span>
@@ -152,23 +186,6 @@
     <div id="access-user-list" aria-live="polite"></div>
     <p id="access-user-status" role="status" aria-live="polite"></p>
   </div>
-  <div id="private-user-panel" hidden>
-    <h2 data-i18n="privateAccessTitle">Privatnachrichten-Übersetzung</h2>
-    <p data-i18n="privateAccessHelp">Der Hauptadmin und die hier freigeschalteten Benutzer dürfen private Nachrichten übersetzen. Diese Freigabe gilt serverübergreifend.</p>
-    <form id="private-user-form">
-      <div class="row">
-        <label><span data-i18n="userId">Discord-Benutzer-ID</span>
-          <input id="private-user-id" inputmode="numeric" pattern="[0-9]+" maxlength="20" autocomplete="off" required>
-        </label>
-        <label><span data-i18n="userName">Bezeichnung (optional)</span>
-          <input id="private-user-name" maxlength="80" autocomplete="off">
-        </label>
-      </div>
-      <button type="submit" class="secondary" data-i18n="addAccess">Zugriff hinzufügen</button>
-    </form>
-    <div id="private-user-list" aria-live="polite"></div>
-    <p id="private-user-status" role="status" aria-live="polite"></p>
-  </div>
   </section>
   </main>
   <script src="/i18n.js"></script>
@@ -193,6 +210,10 @@
     const accessUserStatus = document.querySelector("#access-user-status");
     const settingsNotice = document.querySelector("#settings-notice");
     const privateUserPanel = document.querySelector("#private-user-panel");
+    const globalSettingsButton = document.querySelector("#global-settings");
+    const globalSettingsDialog = document.querySelector("#global-settings-dialog");
+    const privateEnabledForm = document.querySelector("#private-enabled-form");
+    const privateEnabled = document.querySelector("#private-enabled");
     const privateUserForm = document.querySelector("#private-user-form");
     const privateUserId = document.querySelector("#private-user-id");
     const privateUserName = document.querySelector("#private-user-name");
@@ -229,6 +250,7 @@
     let languages = [];
     let accessUsers = [];
     let privateUsers = [];
+    let savedPrivateEnabled = false;
     let channelsLoaded = false;
     let pickerIndex = 0;
     const settingsForm = document.querySelector("#form");
@@ -605,41 +627,53 @@
         const label = el("span", user.name ? `${user.name} (${user.id})` : user.id);
         const remove = translated("button", "remove");
         remove.type = "button"; remove.className = "secondary";
-        remove.onclick = () => savePrivateUsers(privateUsers.filter(entry => entry.id !== user.id));
+        remove.onclick = () => savePrivateSettings({users: privateUsers.filter(entry => entry.id !== user.id)});
         row.append(label, remove);
         privateUserList.appendChild(row);
       }
     }
-    async function savePrivateUsers(users) {
+    async function savePrivateSettings(settings) {
       i18n.message(privateUserStatus, "saving"); privateUserStatus.className = "";
       privateUserPanel.querySelectorAll("button").forEach(button => { button.disabled = true; });
+      privateEnabled.disabled = true;
       try {
         const result = await request("/api/private-translation-users", {
-          method: "PUT", body: JSON.stringify({users})
+          method: "PUT", body: JSON.stringify(settings)
         });
-        privateUsers = result.users; renderPrivateUsers();
-        i18n.message(privateUserStatus, "privateAccessSaved");
+        privateUsers = result.users; savedPrivateEnabled = result.enabled;
+        if ("enabled" in settings) privateEnabled.checked = savedPrivateEnabled;
+        renderPrivateUsers();
+        i18n.message(privateUserStatus, "enabled" in settings ? "privateSettingsSaved" : "privateAccessSaved");
         privateUserStatus.className = "success";
         return true;
       } catch (error) {
+        if ("enabled" in settings) privateEnabled.checked = savedPrivateEnabled;
         showError(privateUserStatus, error);
         return false;
       } finally {
         privateUserPanel.querySelectorAll("button").forEach(button => { button.disabled = false; });
+        privateEnabled.disabled = false;
       }
     }
     async function loadPrivateUsers() {
       try {
         const result = await request("/api/private-translation-users");
-        privateUsers = result.users; privateUserPanel.hidden = false;
+        privateUsers = result.users; savedPrivateEnabled = result.enabled;
+        privateEnabled.checked = savedPrivateEnabled; globalSettingsButton.hidden = false;
         renderPrivateUsers();
       } catch (error) {
         if (error.status !== 401 && error.status !== 403) {
-          privateUserPanel.hidden = false; privateUserForm.hidden = true;
+          globalSettingsButton.hidden = false; privateUserForm.hidden = true; privateEnabledForm.hidden = true;
           showError(privateUserStatus, error);
         }
       }
     }
+    globalSettingsButton.onclick = () => globalSettingsDialog.showModal();
+    document.querySelector("#close-global-settings").onclick = () => globalSettingsDialog.close();
+    privateEnabledForm.onsubmit = async event => {
+      event.preventDefault();
+      await savePrivateSettings({enabled: privateEnabled.checked});
+    };
     privateUserForm.onsubmit = async event => {
       event.preventDefault();
       const id = privateUserId.value.trim();
@@ -648,7 +682,7 @@
         privateUserStatus.className = "error";
         return;
       }
-      if (await savePrivateUsers([...privateUsers, {id, name: privateUserName.value.trim()}])) {
+      if (await savePrivateSettings({users: [...privateUsers, {id, name: privateUserName.value.trim()}]})) {
         privateUserId.value = ""; privateUserName.value = "";
       }
     };

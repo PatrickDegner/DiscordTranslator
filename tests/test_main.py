@@ -2558,9 +2558,47 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
         for settings, error in cases:
             with self.subTest(settings=settings), \
                  patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token", **settings}, clear=True), \
-                 patch("main.load_dotenv"):
+                 patch("main.load_dotenv"), \
+                 patch("main.read_private_translation_settings", return_value=(None, {})):
                 with self.assertRaisesRegex(ValueError, error):
                     await run_bot()
+
+    async def test_saved_private_enablement_takes_precedence_at_startup(self) -> None:
+        with patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token", "PRIVATE_TRANSLATION_ENABLED": "true"},
+                        clear=True), \
+             patch("main.load_dotenv"), \
+             patch("main.read_private_translation_settings", return_value=(False, {})), \
+             patch("main.configured_translator_factory", side_effect=RuntimeError("reached provider")):
+            with self.assertRaisesRegex(RuntimeError, "reached provider"):
+                await run_bot()
+        with patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token"}, clear=True), \
+             patch("main.load_dotenv"), \
+             patch("main.read_private_translation_settings", return_value=(True, {})):
+            with self.assertRaisesRegex(ValueError, "requires a valid ADMIN_WEB_OWNER_ID"):
+                await run_bot()
+
+    async def test_startup_registers_commands_with_effective_private_setting(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "private_translation_users.json"
+            cases = (
+                ({"users": []}, "true", True),
+                ({"enabled": False, "users": []}, "true", False),
+                ({"enabled": True, "users": []}, "false", True),
+            )
+            for data, legacy, expected in cases:
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.subTest(data=data), \
+                     patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token", "ADMIN_WEB_OWNER_ID": "42",
+                                             "PRIVATE_TRANSLATION_ENABLED": legacy}, clear=True), \
+                     patch("main.load_dotenv"), \
+                     patch("main.PRIVATE_TRANSLATION_USERS_PATH", path), \
+                     patch("main.CHANNEL_SETTINGS_PATH", Path(directory) / "missing.json"), \
+                     patch("main.configured_translator_factory", return_value=DirectionalTranslator), \
+                     patch("main.MessageStore"), patch("main.ChannelTranslator"), \
+                     patch("main.register_discord_commands", side_effect=RuntimeError("registered")) as register:
+                    with self.assertRaisesRegex(RuntimeError, "registered"):
+                        await run_bot()
+                    self.assertEqual(register.call_args.kwargs["user_install_enabled"], expected)
 
     async def test_disabled_user_install_rejects_stale_user_installed_commands(self) -> None:
         store = MessageStore(":memory:")
@@ -2630,6 +2668,30 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
                 await language.callback(interaction, "French")
                 self.assertEqual(store.user_language(43), "fr")
 
+                path.write_text(json.dumps({"enabled": False, "users": [{"id": "43", "name": "Friend"}]}),
+                                encoding="utf-8")
+                translator.translate_message.reset_mock()
+                await command.callback(interaction, message)
+                translator.translate_message.assert_not_awaited()
+                store.clear_user_language(43)
+                await language.callback(interaction, "French")
+                self.assertIsNone(store.user_language(43))
+                interaction.user.id = 42
+                await command.callback(interaction, message)
+                translator.translate_message.assert_not_awaited()
+                interaction.user.id = 43
+                interaction.guild_id = 1
+                interaction.is_guild_integration.return_value = True
+                message.guild = SimpleNamespace(id=1)
+                await command.callback(interaction, message)
+                translator.translate_message.assert_awaited_once()
+                interaction.guild_id = None
+                interaction.is_guild_integration.return_value = False
+                message.guild = None
+                translator.translate_message.reset_mock()
+                path.write_text(json.dumps({"enabled": True, "users": [{"id": "43", "name": "Friend"}]}),
+                                encoding="utf-8")
+
                 interaction.guild_id = 1
                 interaction.channel_id = 10
                 message.channel = SimpleNamespace(id=10)
@@ -2642,6 +2704,13 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
                 await command.callback(interaction, message)
                 translator.translate_message.assert_not_awaited()
                 interaction.guild_id = None
+
+                path.write_text('{"enabled": "true", "users": [{"id": "43", "name": "Friend"}]}',
+                                encoding="utf-8")
+                translator.translate_message.reset_mock()
+                await command.callback(interaction, message)
+                self.assertIn("Could not check", interaction.response.send_message.await_args.args[0])
+                translator.translate_message.assert_not_awaited()
 
                 path.write_text('{"users": []}', encoding="utf-8")
                 translator.translate_message.reset_mock()

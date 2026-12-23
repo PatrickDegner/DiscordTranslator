@@ -141,7 +141,8 @@ configured URL, sign in with Discord, and:
 | **Channel groups** | Connect channels on one server; translation works in both directions. |
 | **Single-channel translations** | Choose one channel and two distinct languages. |
 | **Glossary** | Specify preferred source and target terms for a language pair. |
-| **Access** | Let the primary admin manage dashboard and private-chat translation access. |
+| **Access** | Let the primary admin manage dashboard access for the selected server. |
+| **Global settings** | Enable private-chat translation and approve users across all servers. |
 
 Each channel can appear in only one group or single-channel translation.
 

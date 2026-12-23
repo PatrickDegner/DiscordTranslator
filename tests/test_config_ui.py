@@ -64,19 +64,23 @@ class DashboardBrowserTests(unittest.TestCase):
 
         fixture = """
         <script>
+        const privateSettings = {users: [], enabled: false};
         window.fetch = async (path, options = {}) => {
+          if (path === "/api/private-translation-users" && location.search === "?not-owner")
+            return new Response("{}", {status: 403});
           const responses = {
-            "/api/servers": {servers: [{id: "1", name: "Example"}]},
+            "/api/servers": {servers: location.search === "?no-servers" ? [] : [{id: "1", name: "Example"}]},
             "/api/languages": {languages: []},
             "/api/settings": {groups: [], single_channels: [], glossary: [{
               source_language: "en", target_language: "de", source_term: "quest", target_term: "Aufgabe"
             }]},
             "/api/access-users": {users: []},
-            "/api/private-translation-users": {users: []},
+            "/api/private-translation-users": privateSettings,
             "/api/channels": {servers: []}
           };
-          const result = path === "/api/private-translation-users" && options.method === "PUT"
-            ? JSON.parse(options.body) : responses[path];
+          if (path === "/api/private-translation-users" && options.method === "PUT")
+            Object.assign(privateSettings, JSON.parse(options.body));
+          const result = responses[path];
           return new Response(JSON.stringify(result), {status: 200});
         };
         </script>
@@ -84,8 +88,27 @@ class DashboardBrowserTests(unittest.TestCase):
         check = """
         <script>
         const timer = setInterval(async () => {
+          if (location.search === "?no-servers") {
+            if (document.querySelector("#global-settings").hidden) return;
+            clearInterval(timer);
+            document.querySelector("#global-settings").click();
+            if (!document.querySelector("#global-settings-dialog").open) {
+              document.body.dataset.testResult = "settings-not-open"; return;
+            }
+            document.querySelector("#private-enabled").checked = true;
+            document.querySelector("#private-enabled-form").requestSubmit();
+            for (let i = 0; i < 100 && document.querySelector("#private-enabled-form button").disabled; i++)
+              await new Promise(resolve => setTimeout(resolve, 10));
+            document.body.dataset.testResult = privateSettings.enabled ? "pass" : "no-server-enable-failed";
+            return;
+          }
           if (document.querySelector("#save").disabled) return;
           clearInterval(timer);
+          if (location.search === "?not-owner") {
+            document.body.dataset.testResult = document.querySelector("#global-settings").hidden
+              ? "pass" : "settings-visible-to-non-owner";
+            return;
+          }
           const source = document.querySelector(".source_term");
           const target = document.querySelector(".target_term");
           if (!source || !target) { document.body.dataset.testResult = "missing"; return; }
@@ -99,7 +122,18 @@ class DashboardBrowserTests(unittest.TestCase):
               target.value !== "Aufgabe") {
             document.body.dataset.testResult = "lost"; return;
           }
-          document.querySelector("#tab-access").click();
+          document.querySelector("#server-selector").value = "";
+          document.querySelector("#global-settings").click();
+          if (!document.querySelector("#global-settings-dialog").open) {
+            document.body.dataset.testResult = "settings-not-open"; return;
+          }
+          document.querySelector("#private-enabled").checked = true;
+          document.querySelector("#private-enabled-form").requestSubmit();
+          for (let i = 0; i < 100 && document.querySelector("#private-enabled-form button").disabled; i++)
+            await new Promise(resolve => setTimeout(resolve, 10));
+          if (!privateSettings.enabled) {
+            document.body.dataset.testResult = "enable-failed"; return;
+          }
           document.querySelector("#private-user-id").value = "1234";
           document.querySelector("#private-user-name").value = "Friend";
           document.querySelector("#private-user-form").requestSubmit();
@@ -121,7 +155,7 @@ class DashboardBrowserTests(unittest.TestCase):
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                if self.path == "/":
+                if urllib.parse.urlsplit(self.path).path == "/":
                     data = html.encode("utf-8")
                     content_type = "text/html; charset=utf-8"
                 elif self.path == "/i18n.js":
@@ -144,15 +178,17 @@ class DashboardBrowserTests(unittest.TestCase):
         thread.start()
         try:
             with tempfile.TemporaryDirectory() as profile:
-                result = subprocess.run(
-                    [browser, "--headless", "--disable-gpu", "--no-first-run",
-                     f"--user-data-dir={profile}", "--virtual-time-budget=5000", "--dump-dom",
-                     f"http://127.0.0.1:{server.server_port}/"],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue('data-test-result="pass"' in result.stdout,
-                                "Dashboard glossary or private-chat access controls did not work")
+                for query in ("", "?no-servers", "?not-owner"):
+                    with self.subTest(query=query):
+                        result = subprocess.run(
+                            [browser, "--headless", "--disable-gpu", "--no-first-run",
+                             f"--user-data-dir={profile}", "--virtual-time-budget=5000", "--dump-dom",
+                             f"http://127.0.0.1:{server.server_port}/{query}"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue('data-test-result="pass"' in result.stdout,
+                                        f"Dashboard controls failed: {result.stdout[result.stdout.find('<body'):][:200]}")
         finally:
             server.shutdown()
             server.server_close()
@@ -1219,17 +1255,36 @@ class ServerScopeTests(unittest.TestCase):
         endpoint = "/api/private-translation-users"
         self.assertEqual(self.request("GET", endpoint, "helper")[0], 403)
         self.assertEqual(self.request("PUT", endpoint, "helper", data={"users": []})[0], 403)
-        self.assertEqual(self.request("GET", endpoint, "owner"), (200, {"users": []}))
+        self.assertEqual(self.request("GET", endpoint, "owner"), (200, {"enabled": False, "users": []}))
         users = [{"id": "1234", "name": "Friend"}]
-        self.assertEqual(self.request("PUT", endpoint, "owner", data={"users": users}), (200, {"users": users}))
+        self.assertEqual(self.request("PUT", endpoint, "owner", data={"users": users}),
+                         (200, {"enabled": False, "users": users}))
         path = self.env_path.with_name("private_translation_users.json")
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"users": users})
-        self.assertEqual(self.request("GET", endpoint, "owner", "2"), (200, {"users": users}))
+        self.assertEqual(self.request("GET", endpoint, "owner", "2"),
+                         (200, {"enabled": False, "users": users}))
         self.assertEqual(self.request("PUT", endpoint, "owner", data={"users": [{"id": "456"}]})[0], 400)
         self.assertEqual(self.request("PUT", endpoint, "owner", data={"users": [{"id": "bad"}]})[0], 400)
         self.assertEqual(self.request("GET", endpoint, "owner")[1]["users"], users)
         self.assertEqual(self.request("PUT", endpoint, "owner", data={"users": []})[0], 200)
         self.assertEqual(self.request("GET", endpoint, "owner")[1]["users"], [])
+
+    def test_private_translation_enablement_migrates_and_preserves_users(self) -> None:
+        endpoint = "/api/private-translation-users"
+        path = self.env_path.with_name("private_translation_users.json")
+        users = [{"id": "1234", "name": "Friend"}]
+        path.write_text(json.dumps({"users": users}), encoding="utf-8")
+        self.server.private_translation_default_enabled = True
+        self.assertEqual(self.request("GET", endpoint, "owner")[1], {"enabled": True, "users": users})
+        self.assertEqual(self.request("PUT", endpoint, "helper", data={"enabled": False})[0], 403)
+        self.assertEqual(self.request("PUT", endpoint, "owner", data={"enabled": False})[1],
+                         {"enabled": False, "users": users})
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"enabled": False, "users": users})
+        self.assertEqual(self.request("PUT", endpoint, "owner", data={"users": []})[1],
+                         {"enabled": False, "users": []})
+        self.assertEqual(self.request("PUT", endpoint, "owner", data={"enabled": "true"})[0], 400)
+        self.assertEqual(self.request("PUT", endpoint, "owner", data={"enabled": True})[1],
+                         {"enabled": True, "users": []})
 
     def test_single_channels_are_scoped_validated_and_preserved_for_old_clients(self) -> None:
         settings_path = self.env_path.with_name("settings.json")
