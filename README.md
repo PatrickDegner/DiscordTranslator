@@ -18,6 +18,7 @@ Powered by Google Gemini or OpenAI.
 | **Public thread support** | Mirror public-thread conversations across grouped channels; threads in a single-channel setup inherit their parent channel's controls. |
 | **Private message translation** | Translate a selected message or up to 10 messages from a chosen point, visible only to you. |
 | **Image text translation** | Privately translate readable text in an attached image, together with its caption, using the existing **Translate message** action. Requires an opt-in OpenAI image model. |
+| **Private-chat translation** | Approved users can translate individual messages in DMs using the user-installed app. Optional; see [setup](docs/operations.md#private-chat-translation). |
 | **Conversation context and glossaries** | Use recent messages and replies as context, and provide preferred terms for each server and language pair. |
 | **Conversation sync** | Forward attachments and sync edits, reactions, and deletions; use native replies when possible. |
 | **Admin dashboard** | Configure channels, languages, per-channel controls, glossaries, and website access. |
@@ -140,7 +141,7 @@ configured URL, sign in with Discord, and:
 | **Channel groups** | Connect channels on one server; translation works in both directions. |
 | **Single-channel translations** | Choose one channel and two distinct languages. |
 | **Glossary** | Specify preferred source and target terms for a language pair. |
-| **Website access** | Let the primary admin grant users access to the selected server. |
+| **Access** | Let the primary admin manage dashboard and private-chat translation access. |
 
 Each channel can appear in only one group or single-channel translation.
 
@@ -159,6 +160,8 @@ Open a **message's** context menu in a server:
 | `/translation-language` | Set a preferred language, or use `clear` to return to your Discord language. |
 
 These commands work in servers, including outside configured translation channels.
+Approved users can also use **Translate message** and `/translation-language`
+in private chats after [setting up the user-installed app](docs/operations.md#private-chat-translation).
 For image translation, [enable an OpenAI image model](#3-configure-the-bot).
 **Translate message** supports one static PNG, JPEG, or WebP attachment up to
 10 MB and 20 megapixels. **Translate from here** remains text-only.

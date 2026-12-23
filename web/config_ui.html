@@ -103,7 +103,7 @@
     <button type="button" role="tab" id="tab-groups" aria-controls="panel-groups" aria-selected="true" data-i18n="groups">Channel-Gruppen</button>
     <button type="button" role="tab" id="tab-single" aria-controls="panel-single" aria-selected="false" tabindex="-1" data-i18n="singleChannels">Einzelne Channel-Übersetzungen</button>
     <button type="button" role="tab" id="tab-glossary" aria-controls="panel-glossary" aria-selected="false" tabindex="-1" data-i18n="glossary">Glossar</button>
-    <button type="button" role="tab" id="tab-access" aria-controls="panel-access" aria-selected="false" tabindex="-1" data-i18n="accessTitle">Website-Zugriff</button>
+    <button type="button" role="tab" id="tab-access" aria-controls="panel-access" aria-selected="false" tabindex="-1" data-i18n="accessTitle">Zugriff</button>
   </nav>
   <form id="form">
     <section class="panel" id="panel-groups" role="tabpanel" aria-labelledby="tab-groups">
@@ -133,7 +133,7 @@
     </div>
   </form>
   <section class="panel" id="panel-access" role="tabpanel" aria-labelledby="tab-access" hidden>
-    <h2 data-i18n="accessTitle">Website-Zugriff</h2>
+    <h2 data-i18n="websiteAccessTitle">Website-Zugriff</h2>
     <p data-i18n="settingsDescription">Website-Zugriff für den gewählten Server verwalten.</p>
     <p id="settings-notice" data-i18n="settingsNotice">Website-Zugriffe können nur vom Hauptadmin verwaltet werden.</p>
   <div id="access-user-panel" hidden>
@@ -151,6 +151,23 @@
     </form>
     <div id="access-user-list" aria-live="polite"></div>
     <p id="access-user-status" role="status" aria-live="polite"></p>
+  </div>
+  <div id="private-user-panel" hidden>
+    <h2 data-i18n="privateAccessTitle">Privatnachrichten-Übersetzung</h2>
+    <p data-i18n="privateAccessHelp">Der Hauptadmin und die hier freigeschalteten Benutzer dürfen private Nachrichten übersetzen. Diese Freigabe gilt serverübergreifend.</p>
+    <form id="private-user-form">
+      <div class="row">
+        <label><span data-i18n="userId">Discord-Benutzer-ID</span>
+          <input id="private-user-id" inputmode="numeric" pattern="[0-9]+" maxlength="20" autocomplete="off" required>
+        </label>
+        <label><span data-i18n="userName">Bezeichnung (optional)</span>
+          <input id="private-user-name" maxlength="80" autocomplete="off">
+        </label>
+      </div>
+      <button type="submit" class="secondary" data-i18n="addAccess">Zugriff hinzufügen</button>
+    </form>
+    <div id="private-user-list" aria-live="polite"></div>
+    <p id="private-user-status" role="status" aria-live="polite"></p>
   </div>
   </section>
   </main>
@@ -175,6 +192,12 @@
     const accessUserList = document.querySelector("#access-user-list");
     const accessUserStatus = document.querySelector("#access-user-status");
     const settingsNotice = document.querySelector("#settings-notice");
+    const privateUserPanel = document.querySelector("#private-user-panel");
+    const privateUserForm = document.querySelector("#private-user-form");
+    const privateUserId = document.querySelector("#private-user-id");
+    const privateUserName = document.querySelector("#private-user-name");
+    const privateUserList = document.querySelector("#private-user-list");
+    const privateUserStatus = document.querySelector("#private-user-status");
     const tabs = [...document.querySelectorAll('[role="tab"]')];
     const saveBar = document.querySelector(".save-bar");
     function selectTab(tab, focus = false) {
@@ -205,6 +228,7 @@
     let settingsRevision = 0;
     let languages = [];
     let accessUsers = [];
+    let privateUsers = [];
     let channelsLoaded = false;
     let pickerIndex = 0;
     const settingsForm = document.querySelector("#form");
@@ -570,6 +594,64 @@
         accessUserIdInput.value = ""; accessUserNameInput.value = "";
       }
     };
+    function renderPrivateUsers() {
+      privateUserList.replaceChildren();
+      if (!privateUsers.length) {
+        privateUserList.appendChild(translated("p", "noUsers"));
+        return;
+      }
+      for (const user of privateUsers) {
+        const row = el("div"); row.className = "access-user-row";
+        const label = el("span", user.name ? `${user.name} (${user.id})` : user.id);
+        const remove = translated("button", "remove");
+        remove.type = "button"; remove.className = "secondary";
+        remove.onclick = () => savePrivateUsers(privateUsers.filter(entry => entry.id !== user.id));
+        row.append(label, remove);
+        privateUserList.appendChild(row);
+      }
+    }
+    async function savePrivateUsers(users) {
+      i18n.message(privateUserStatus, "saving"); privateUserStatus.className = "";
+      privateUserPanel.querySelectorAll("button").forEach(button => { button.disabled = true; });
+      try {
+        const result = await request("/api/private-translation-users", {
+          method: "PUT", body: JSON.stringify({users})
+        });
+        privateUsers = result.users; renderPrivateUsers();
+        i18n.message(privateUserStatus, "privateAccessSaved");
+        privateUserStatus.className = "success";
+        return true;
+      } catch (error) {
+        showError(privateUserStatus, error);
+        return false;
+      } finally {
+        privateUserPanel.querySelectorAll("button").forEach(button => { button.disabled = false; });
+      }
+    }
+    async function loadPrivateUsers() {
+      try {
+        const result = await request("/api/private-translation-users");
+        privateUsers = result.users; privateUserPanel.hidden = false;
+        renderPrivateUsers();
+      } catch (error) {
+        if (error.status !== 401 && error.status !== 403) {
+          privateUserPanel.hidden = false; privateUserForm.hidden = true;
+          showError(privateUserStatus, error);
+        }
+      }
+    }
+    privateUserForm.onsubmit = async event => {
+      event.preventDefault();
+      const id = privateUserId.value.trim();
+      if (!/^[0-9]{1,20}$/.test(id) || privateUsers.some(user => user.id === id)) {
+        i18n.message(privateUserStatus, "invalidUser");
+        privateUserStatus.className = "error";
+        return;
+      }
+      if (await savePrivateUsers([...privateUsers, {id, name: privateUserName.value.trim()}])) {
+        privateUserId.value = ""; privateUserName.value = "";
+      }
+    };
     document.querySelector("#logout").onclick = async () => {
       try {
         await request("/logout", {method: "POST"});
@@ -676,6 +758,7 @@
     };
     async function initialize() {
       retryServer.hidden = true; serverHelp.hidden = true; i18n.clear(serverStatus); serverStatus.className = "";
+      await loadPrivateUsers();
       try {
         const [serverData, languageData] = await Promise.all([request("/api/servers"), request("/api/languages")]);
         languages = languageData.languages;

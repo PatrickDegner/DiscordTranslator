@@ -35,6 +35,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("discord_translator")
 CHANNEL_SETTINGS_PATH = Path(__file__).resolve().with_name("settings.json")
+PRIVATE_TRANSLATION_USERS_PATH = Path(__file__).resolve().with_name("private_translation_users.json")
 PRESERVED_TOKEN_PATTERN = re.compile(
     r"```[\s\S]*?(?:```|\Z)|`[^`\n]+`"
     r"|<a?:[A-Za-z0-9_]+:\d+>|<(?:@!?|@&|#)\d+>"
@@ -2510,15 +2511,63 @@ def validate_image_data(image_data: bytes, media_type: str) -> None:
         raise ValueError("The attachment is not a valid PNG, JPEG, or WebP image.") from exc
 
 
+def read_private_translation_users(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Invalid private translation access list.") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("users"), list):
+        raise ValueError("Invalid private translation access list.")
+    users: dict[str, str] = {}
+    for entry in data["users"]:
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid private translation access list.")
+        user_id, name = entry.get("id"), entry.get("name")
+        if (
+            not isinstance(user_id, str) or not user_id.isascii() or not user_id.isdecimal()
+            or len(user_id) > 20 or int(user_id) <= 0 or str(int(user_id)) != user_id
+            or not isinstance(name, str) or len(name) > 80 or user_id in users
+        ):
+            raise ValueError("Invalid private translation access list.")
+        users[user_id] = name
+    return users
+
+
 def register_discord_commands(
-    client: discord.Client, translator: ChannelTranslator,
+    client: discord.Client, translator: ChannelTranslator, *, user_install_enabled: bool = False,
 ) -> app_commands.CommandTree:
     tree = app_commands.CommandTree(client)
 
-    @tree.command(name="translation-language", description="Set your private translation language.")
+    async def allowed_user_install(interaction: discord.Interaction) -> bool:
+        if interaction.guild_id is not None and interaction.is_guild_integration():
+            return True
+        if not user_install_enabled or not interaction.is_user_integration():
+            await interaction.response.send_message(
+                "You are not authorized to use private translation.", ephemeral=True,
+            )
+            return False
+        try:
+            users = read_private_translation_users(PRIVATE_TRANSLATION_USERS_PATH)
+        except ValueError:
+            logger.exception("Could not read the private translation access list.")
+            await interaction.response.send_message(
+                "Could not check private translation access. Please try again later.", ephemeral=True,
+            )
+            return False
+        owner_id = os.getenv("ADMIN_WEB_OWNER_ID", "").strip()
+        if str(interaction.user.id) == owner_id or str(interaction.user.id) in users:
+            return True
+        await interaction.response.send_message(
+            "You are not authorized to use private translation.", ephemeral=True,
+        )
+        return False
+
     @app_commands.describe(language="Language name or ISO code, or clear to remove your preference")
-    @app_commands.guild_only()
     async def set_language(interaction: discord.Interaction, language: str) -> None:
+        if not await allowed_user_install(interaction):
+            return
         value = language.strip()
         if value.casefold() == "clear":
             try:
@@ -2551,10 +2600,27 @@ def register_discord_commands(
             ephemeral=True,
         )
 
-    @app_commands.guild_only()
+    if user_install_enabled:
+        set_language = app_commands.allowed_installs(guilds=True, users=True)(set_language)
+        set_language = app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)(set_language)
+    else:
+        set_language = app_commands.guild_only()(set_language)
+        set_language = app_commands.allowed_installs(guilds=True, users=False)(set_language)
+    tree.command(name="translation-language", description="Set your private translation language.")(set_language)
+
     async def translate_selected(interaction: discord.Interaction, message: discord.Message) -> None:
-        if interaction.guild_id is None or message.guild is None or message.guild.id != interaction.guild_id:
+        if interaction.guild_id is not None and (
+            message.guild is not None and message.guild.id != interaction.guild_id
+            or message.guild is None and (
+                not user_install_enabled or message.channel.id != interaction.channel_id
+            )
+        ):
             await interaction.response.send_message("This message is not from this server.", ephemeral=True)
+            return
+        if interaction.guild_id is None and (not user_install_enabled or message.guild is not None):
+            await interaction.response.send_message("This message is not from this server.", ephemeral=True)
+            return
+        if not await allowed_user_install(interaction):
             return
         try:
             target = interaction_translation_language(interaction, translator.store)
@@ -2616,11 +2682,7 @@ def register_discord_commands(
                 logger.exception("Image translation failed for message %s.", message.id)
                 await interaction.followup.send("Translation failed. Please try again later.", ephemeral=True)
                 return
-            chunks = split_message(f"🌐 {target.upper()}\n{translated_image}")
-            for chunk in chunks:
-                await interaction.followup.send(
-                    chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
-                )
+            await send_private_translation(interaction, f"🌐 {target.upper()}\n{translated_image}")
             return
         if not message.content.strip():
             await interaction.response.send_message("This message has no text to translate.", ephemeral=True)
@@ -2634,12 +2696,27 @@ def register_discord_commands(
             logger.exception("On-demand translation failed for message %s.", message.id)
             await interaction.followup.send("Translation failed. Please try again later.", ephemeral=True)
             return
-        chunks = split_message(f"🌐 {target.upper()}\n{translated.translations[target]}")
+        await send_private_translation(interaction, f"🌐 {target.upper()}\n{translated.translations[target]}")
+
+    async def send_private_translation(interaction: discord.Interaction, text: str) -> None:
+        chunks = split_message(text)
+        if user_install_enabled and not (
+            interaction.guild_id is not None and interaction.is_guild_integration()
+        ) and len(chunks) > 5:
+            chunks = chunks[:4] + ["Translation truncated because Discord limits private app responses."]
         for chunk in chunks:
             await interaction.followup.send(
                 chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
             )
 
+    if user_install_enabled:
+        translate_selected = app_commands.allowed_installs(guilds=True, users=True)(translate_selected)
+        translate_selected = app_commands.allowed_contexts(
+            guilds=True, dms=True, private_channels=True,
+        )(translate_selected)
+    else:
+        translate_selected = app_commands.guild_only()(translate_selected)
+        translate_selected = app_commands.allowed_installs(guilds=True, users=False)(translate_selected)
     tree.add_command(app_commands.ContextMenu(name=TRANSLATE_MESSAGE_NAME, callback=translate_selected))
 
     @app_commands.guild_only()
@@ -2721,6 +2798,7 @@ def register_discord_commands(
                     chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
                 )
 
+    translate_from_here = app_commands.allowed_installs(guilds=True, users=False)(translate_from_here)
     tree.add_command(app_commands.ContextMenu(name=TRANSLATE_FROM_HERE_NAME, callback=translate_from_here))
     return tree
 
@@ -2770,6 +2848,15 @@ async def run_bot(discovery_server: DiscoveryServer | None = None) -> None:
     if not token:
         raise ValueError("DISCORD_BOT_TOKEN must be set in the .env file.")
 
+    user_install_setting = os.getenv("PRIVATE_TRANSLATION_ENABLED", "").strip().lower()
+    if user_install_setting not in ("", "false", "true"):
+        raise ValueError("PRIVATE_TRANSLATION_ENABLED must be true or false.")
+    owner_id = os.getenv("ADMIN_WEB_OWNER_ID", "").strip()
+    if user_install_setting == "true" and (
+        not owner_id.isascii() or not owner_id.isdecimal()
+        or len(owner_id) > 20 or int(owner_id) <= 0 or str(int(owner_id)) != owner_id
+    ):
+        raise ValueError("PRIVATE_TRANSLATION_ENABLED requires a valid ADMIN_WEB_OWNER_ID.")
     translator_factory = configured_translator_factory()
     image_model = configured_image_translation_model()
     channel_settings = load_channel_settings(CHANNEL_SETTINGS_PATH)
@@ -2790,7 +2877,7 @@ async def run_bot(discovery_server: DiscoveryServer | None = None) -> None:
         translator_factory=translator_factory,
         image_model=image_model,
     )
-    commands = register_discord_commands(client, translator)
+    commands = register_discord_commands(client, translator, user_install_enabled=user_install_setting == "true")
     commands_synced = False
     translator.routes.clear()
     settings_file_seen = CHANNEL_SETTINGS_PATH.exists()

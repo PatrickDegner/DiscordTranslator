@@ -5,6 +5,7 @@
 - [Environment and dashboard setup](#environment-and-dashboard-setup)
 - [Translation behavior](#translation-behavior)
 - [Private translations](#private-translations)
+- [Private-chat translation](#private-chat-translation)
 - [Retries and limits](#retries-and-limits)
 - [Troubleshooting](#troubleshooting)
 - [Data files](#data-files)
@@ -28,6 +29,7 @@ service.
 | `OPENAI_API_KEY` | OpenAI API key, required for OpenAI. |
 | `OPENAI_MODEL` | OpenAI chat model; defaults to `gpt-4o-mini`. |
 | `OPENAI_IMAGE_MODEL` | Optional OpenAI vision model for image translation. Blank disables image processing. |
+| `PRIVATE_TRANSLATION_ENABLED` | Set to `true` to enable approved user-installed app commands; defaults to `false`. |
 | `MESSAGE_STORE_PATH` | SQLite path; defaults to `translator_state.sqlite3`. |
 | `DISCORD_OAUTH_CLIENT_ID` | Discord application ID for the dashboard. |
 | `DISCORD_OAUTH_CLIENT_SECRET` | Discord OAuth client secret. |
@@ -67,8 +69,8 @@ The callback must use HTTPS except on `localhost`, `127.0.0.1`, or `::1`.
 | Approved users | Can manage only explicitly authorized servers; cannot manage website access. |
 | New server | Its allowlist is empty; only the primary admin can use the dashboard for it. |
 
-Access is based on Discord user IDs, not roles or membership. The **Website
-access** tab saves changes separately from channel and glossary settings.
+Access is based on Discord user IDs, not roles or membership. The **Access**
+tab saves changes separately from channel and glossary settings.
 Sessions are in memory; restarting the website signs users out.
 
 For standalone setup, run `python -m web.config_ui`. Stop it before starting
@@ -169,9 +171,38 @@ translation commands do not include conversation context.
   interaction locale. Regional variants are reduced to language codes.
 - Both translation menu names follow the user's Discord language for
   supported locales and falls back to English. Translation replies remain private.
-- Commands work in servers, not DMs. Global commands are registered at bot
-  startup and may take time to appear. Same-named global commands are updated;
-  other global commands are left alone.
+- Commands work in servers. With the optional user install enabled,
+  **Translate message** and `/translation-language` also work in private
+  chats. Global commands are registered at bot startup and may take time to
+  appear. Same-named global commands are updated; other global commands are
+  left alone.
+
+## Private-chat translation
+
+1. In the Discord Developer Portal's **Installation** settings, enable
+   **User Install**, add the `applications.commands` scope, and keep the
+   existing **Guild Install** settings.
+2. Set `PRIVATE_TRANSLATION_ENABLED=true` and a valid `ADMIN_WEB_OWNER_ID`
+   in the bot's environment, then restart it.
+3. Use the app's installation link and choose **Add to my apps**. Each
+   approved user must install it to their own account.
+4. As the primary admin, open the dashboard's **Access** tab and add the
+   Discord IDs of users allowed to use private-chat translation. The primary
+   admin is automatically allowed. Adding or removing someone takes effect on
+   their next request and does not grant dashboard access.
+5. In a DM or group DM, open a message's **Apps → Translate message** action.
+   The result is visible only to the requester. Use `/translation-language`
+   to set a preferred language.
+
+The approval list is global, not per server. It also applies when the app is
+used through a user install in a server where the bot is not installed.
+Existing server-installed commands continue to work for server users without
+this approval. **Translate from here** remains server-only.
+
+Only the selected message and, if enabled, its image are sent to the configured
+provider; private-chat history is not fetched. Text translation results may be
+cached in memory until the bot stops. Requests already in progress may finish
+after access is revoked. Providers may charge for each request.
 
 ## Retries and limits
 
@@ -214,6 +245,7 @@ requests are in memory and are lost on restart.
 | `.env` | Private credentials and model settings. |
 | `settings.json` | Server-scoped channel settings and glossaries. |
 | `admin_web_server_users.json` | Per-server website access lists. |
+| `private_translation_users.json` | Global user IDs and optional labels approved for private-chat translation. |
 | `translator_state.sqlite3` | Message, reaction, thread, and user-language associations; path is configurable. |
 | `.env.example` | Template for a new `.env` file. |
 

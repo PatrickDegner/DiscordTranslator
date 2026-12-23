@@ -22,7 +22,10 @@ import discord
 import pycountry
 from dotenv import dotenv_values
 
-from main import channel_groups_from_ui, channel_settings_from_data, glossary_from_ui, single_channels_from_ui
+from main import (
+    channel_groups_from_ui, channel_settings_from_data, glossary_from_ui,
+    read_private_translation_users, single_channels_from_ui,
+)
 
 
 WEB_ROOT = Path(__file__).resolve().parent
@@ -33,6 +36,7 @@ I18N_PATH = WEB_ROOT / "i18n.js"
 LOGO_PATH = WEB_ROOT / "Translate.jpg"
 MAX_BODY = 64 * 1024
 SERVER_ACCESS_FILENAME = "admin_web_server_users.json"
+PRIVATE_TRANSLATION_USERS_FILENAME = "private_translation_users.json"
 OAUTH_STATE_TTL_SECONDS = 600
 ADMIN_SESSION_TTL_SECONDS = 8 * 60 * 60
 MAX_PENDING_OAUTH_STATES = 256
@@ -659,13 +663,27 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 self.send_json(500, {"error": "Website konnte nicht geladen werden."})
         elif parsed.path == "/logged-out":
             self.send_page(200, "You have been signed out.", key="signedOut")
-        elif parsed.path in ("/api/settings", "/api/languages", "/api/access-users", "/api/servers"):
+        elif parsed.path in (
+            "/api/settings", "/api/languages", "/api/access-users", "/api/servers",
+            "/api/private-translation-users",
+        ):
             if not self.authorized():
                 self.send_json(401, {"error": "Bitte erneut mit Discord anmelden."})
                 return
             try:
                 if parsed.path == "/api/languages":
                     self.send_json(200, {"languages": available_languages()})
+                    return
+                if parsed.path == "/api/private-translation-users":
+                    if not self.is_owner_session():
+                        self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
+                        return
+                    with self.server.auth_lock:
+                        users = read_private_translation_users(self.server.private_translation_users_path)
+                    self.send_json(200, {"users": [
+                        {"id": user_id, "name": name}
+                        for user_id, name in sorted(users.items(), key=lambda entry: int(entry[0]))
+                    ]})
                     return
                 if parsed.path == "/api/servers":
                     user_id = self.session_user_id()
@@ -805,7 +823,8 @@ class ConfigHandler(BaseHTTPRequestHandler):
         ):
             self.send_json(403, {"error": "Zugriff verweigert."})
             return
-        if urlsplit(self.path).path != "/api/access-users":
+        path = urlsplit(self.path).path
+        if path not in ("/api/access-users", "/api/private-translation-users"):
             self.send_json(404, {"error": "Nicht gefunden."})
             return
         if not self.authorized():
@@ -815,10 +834,12 @@ class ConfigHandler(BaseHTTPRequestHandler):
             self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
             return
         try:
-            server = self.selected_server()
-            if server is None:
-                return
-            server_id = server["id"]
+            server_id = ""
+            if path == "/api/access-users":
+                server = self.selected_server()
+                if server is None:
+                    return
+                server_id = server["id"]
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= MAX_BODY:
                 raise ValueError("Ungültige Anfragelänge.")
@@ -827,22 +848,35 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 raise ValueError("Die Nutzerliste muss gültige Discord-Benutzer-IDs enthalten.")
             users = normalize_admin_web_users(data.get("users"), self.server.owner_id)
             with self.server.auth_lock:
-                if not self.server_session_valid_locked(server_id):
-                    self.send_json(403, {"error": "Kein Zugriff auf diesen Discord-Server."})
+                session = self.server.sessions.get(self.cookie(ADMIN_SESSION_COOKIE))
+                if not session or session[1] <= time.monotonic() or not hmac.compare_digest(
+                    session[0], self.server.owner_id,
+                ):
+                    self.send_json(403, {"error": "Nur der Hauptadmin darf Website-Zugriffe verwalten."})
                     return
-                access = dict(self.server.server_access)
-                access[server_id] = users
-                save_server_access(self.server.server_access_path, access)
-                self.server.server_access = access
-                self.server.sessions = {
-                    session_id: session
-                    for session_id, session in self.server.sessions.items()
-                    if session[1] > time.monotonic()
-                    and (
-                        hmac.compare_digest(session[0], self.server.owner_id)
-                        or any(session[0] in allowed for allowed in access.values())
-                    )
-                }
+                if path == "/api/private-translation-users":
+                    atomic_write_json(self.server.private_translation_users_path, {
+                        "users": [{"id": user_id, "name": name} for user_id, name in sorted(
+                            users.items(), key=lambda entry: int(entry[0]),
+                        )],
+                    }, ".translator-private-users-")
+                else:
+                    if not self.server_session_valid_locked(server_id):
+                        self.send_json(403, {"error": "Kein Zugriff auf diesen Discord-Server."})
+                        return
+                    access = dict(self.server.server_access)
+                    access[server_id] = users
+                    save_server_access(self.server.server_access_path, access)
+                    self.server.server_access = access
+                    self.server.sessions = {
+                        session_id: session
+                        for session_id, session in self.server.sessions.items()
+                        if session[1] > time.monotonic()
+                        and (
+                            hmac.compare_digest(session[0], self.server.owner_id)
+                            or any(session[0] in allowed for allowed in access.values())
+                        )
+                    }
         except (ValueError, UnicodeDecodeError) as exc:
             self.send_json(400, {"error": str(exc)})
             return
@@ -947,6 +981,7 @@ class ConfigServer(ThreadingHTTPServer):
         self.env_path = env_path
         self.channels_path = env_path.with_name("settings.json")
         self.server_access_path = server_access_path
+        self.private_translation_users_path = env_path.with_name(PRIVATE_TRANSLATION_USERS_FILENAME)
         self.oauth_client_id = client_id
         self.oauth_client_secret = oauth_values["DISCORD_OAUTH_CLIENT_SECRET"]
         self.redirect_uri = redirect_uri

@@ -9,3 +9,4 @@ translator_state.sqlite3-wal
 settings.json
 admin_web_users.json
 admin_web_server_users.json
+private_translation_users.json

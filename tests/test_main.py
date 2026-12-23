@@ -2548,6 +2548,185 @@ class TranslatorConfigurationTests(unittest.TestCase):
 
 
 class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_user_install_requires_valid_owner_configuration(self) -> None:
+        cases = (
+            ({"PRIVATE_TRANSLATION_ENABLED": "yes"}, "PRIVATE_TRANSLATION_ENABLED must be true or false"),
+            ({"PRIVATE_TRANSLATION_ENABLED": "true"}, "requires a valid ADMIN_WEB_OWNER_ID"),
+            ({"PRIVATE_TRANSLATION_ENABLED": "true", "ADMIN_WEB_OWNER_ID": "invalid"},
+             "requires a valid ADMIN_WEB_OWNER_ID"),
+        )
+        for settings, error in cases:
+            with self.subTest(settings=settings), \
+                 patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token", **settings}, clear=True), \
+                 patch("main.load_dotenv"):
+                with self.assertRaisesRegex(ValueError, error):
+                    await run_bot()
+
+    async def test_disabled_user_install_rejects_stale_user_installed_commands(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        client = discord.Client(intents=discord.Intents.none())
+        translator = SimpleNamespace(store=store, glossaries={}, translate_message=AsyncMock())
+        tree = register_discord_commands(client, translator)
+        command = tree.get_command("Translate message", type=discord.AppCommandType.message)
+        language = tree.get_command("translation-language")
+        for item in tree.get_commands():
+            self.assertEqual(item.to_dict(tree)["integration_types"], [0])
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.german,
+            is_guild_integration=Mock(return_value=False), is_user_integration=Mock(return_value=True),
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        message = SimpleNamespace(id=5, guild=SimpleNamespace(id=1), content="Hello")
+        await command.callback(interaction, message)
+        await language.callback(interaction, "French")
+        translator.translate_message.assert_not_awaited()
+        self.assertIsNone(store.user_language(42))
+
+    async def test_user_install_contexts_and_access_control(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "private_translation_users.json"
+            store = MessageStore(":memory:")
+            self.addCleanup(store.close)
+            client = discord.Client(intents=discord.Intents.none())
+            translator = SimpleNamespace(
+                store=store, glossaries={}, image_model=None,
+                translate_message=AsyncMock(return_value=TranslatedMessage("en", {"de": "Hallo"})),
+            )
+            tree = register_discord_commands(client, translator, user_install_enabled=True)
+            command = tree.get_command("Translate message", type=discord.AppCommandType.message)
+            language = tree.get_command("translation-language")
+            from_here = tree.get_command("Translate from here", type=discord.AppCommandType.message)
+            self.assertEqual(command.to_dict(tree)["integration_types"], [0, 1])
+            self.assertEqual(command.to_dict(tree)["contexts"], [0, 1, 2])
+            self.assertEqual(language.to_dict(tree)["contexts"], [0, 1, 2])
+            self.assertEqual(from_here.to_dict(tree)["integration_types"], [0])
+
+            interaction = SimpleNamespace(
+                user=SimpleNamespace(id=42), guild_id=None, locale=discord.Locale.german,
+                is_guild_integration=Mock(return_value=False), is_user_integration=Mock(return_value=True),
+                response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+            message = SimpleNamespace(id=5, guild=None, content="Hello", attachments=[])
+            with patch("main.PRIVATE_TRANSLATION_USERS_PATH", path), \
+                 patch.dict(os.environ, {"ADMIN_WEB_OWNER_ID": "42"}):
+                await command.callback(interaction, message)
+                translator.translate_message.assert_awaited_once()
+                self.assertTrue(interaction.response.defer.await_args.kwargs["ephemeral"])
+
+                interaction.user.id = 43
+                translator.translate_message.reset_mock()
+                await command.callback(interaction, message)
+                translator.translate_message.assert_not_awaited()
+                self.assertIn("not authorized", interaction.response.send_message.await_args.args[0])
+                await language.callback(interaction, "French")
+                self.assertIsNone(store.user_language(43))
+
+                path.write_text(json.dumps({"users": [{"id": "43", "name": "Friend"}]}), encoding="utf-8")
+                await command.callback(interaction, message)
+                translator.translate_message.assert_awaited_once()
+                await language.callback(interaction, "French")
+                self.assertEqual(store.user_language(43), "fr")
+
+                interaction.guild_id = 1
+                interaction.channel_id = 10
+                message.channel = SimpleNamespace(id=10)
+                store.clear_user_language(43)
+                translator.translate_message.reset_mock()
+                await command.callback(interaction, message)
+                translator.translate_message.assert_awaited_once()
+                message.channel.id = 11
+                translator.translate_message.reset_mock()
+                await command.callback(interaction, message)
+                translator.translate_message.assert_not_awaited()
+                interaction.guild_id = None
+
+                path.write_text('{"users": []}', encoding="utf-8")
+                translator.translate_message.reset_mock()
+                await command.callback(interaction, message)
+                translator.translate_message.assert_not_awaited()
+                path.write_text("invalid", encoding="utf-8")
+                await command.callback(interaction, message)
+                self.assertIn("Could not check", interaction.response.send_message.await_args.args[0])
+                translator.translate_message.assert_not_awaited()
+
+                interaction.guild_id = 1
+                interaction.is_guild_integration.return_value = True
+                message.guild = SimpleNamespace(id=1)
+                store.clear_user_language(43)
+                await command.callback(interaction, message)
+                translator.translate_message.assert_awaited_once()
+
+    async def test_user_install_limits_followups_with_visible_truncation(self) -> None:
+        store = MessageStore(":memory:")
+        self.addCleanup(store.close)
+        client = discord.Client(intents=discord.Intents.none())
+        translator = SimpleNamespace(
+            store=store, glossaries={}, image_model=None,
+            translate_message=AsyncMock(return_value=TranslatedMessage("en", {"de": "Hallo"})),
+        )
+        command = register_discord_commands(client, translator, user_install_enabled=True).get_command(
+            "Translate message", type=discord.AppCommandType.message,
+        )
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42), guild_id=None, locale=discord.Locale.german,
+            is_user_integration=Mock(return_value=True),
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        message = SimpleNamespace(id=5, guild=None, content="Hello", attachments=[])
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("main.PRIVATE_TRANSLATION_USERS_PATH", Path(directory) / "users.json"), \
+             patch.dict(os.environ, {"ADMIN_WEB_OWNER_ID": "42"}), \
+             patch("main.split_message", return_value=["one", "two", "three", "four", "five", "six"]):
+            await command.callback(interaction, message)
+        self.assertEqual(interaction.followup.send.await_count, 5)
+        self.assertIn("truncated", interaction.followup.send.await_args.args[0])
+
+    async def test_authorized_private_image_and_unapproved_user_install_in_server(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "private_translation_users.json"
+            path.write_text('{"users": [{"id": "42", "name": "Friend"}]}', encoding="utf-8")
+            store = MessageStore(":memory:")
+            self.addCleanup(store.close)
+            client = discord.Client(intents=discord.Intents.none())
+            image_data = ImageAttachmentTests.png_bytes()
+            attachment = SimpleNamespace(
+                content_type="image/png", filename="image.png", size=len(image_data),
+                read=AsyncMock(return_value=image_data),
+            )
+            translator = SimpleNamespace(
+                store=store, glossaries={}, image_model="vision",
+                translate_image=AsyncMock(return_value="Hallo"), translate_message=AsyncMock(),
+            )
+            command = register_discord_commands(client, translator, user_install_enabled=True).get_command(
+                "Translate message", type=discord.AppCommandType.message,
+            )
+            interaction = SimpleNamespace(
+                user=SimpleNamespace(id=42), guild_id=None, locale=discord.Locale.german,
+                is_guild_integration=Mock(return_value=False), is_user_integration=Mock(return_value=True),
+                response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+            message = SimpleNamespace(id=5, guild=None, content="Hello", attachments=[attachment])
+            with patch("main.PRIVATE_TRANSLATION_USERS_PATH", path), \
+                 patch.dict(os.environ, {"ADMIN_WEB_OWNER_ID": "99"}):
+                await command.callback(interaction, message)
+                translator.translate_image.assert_awaited_once_with(
+                    image_data, "image/png", "Hello", "de", glossary=(),
+                )
+                self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+                interaction.guild_id = 1
+                interaction.user.id = 43
+                message.guild = SimpleNamespace(id=1)
+                attachment.read.reset_mock()
+                translator.translate_image.reset_mock()
+                await command.callback(interaction, message)
+                attachment.read.assert_not_awaited()
+                translator.translate_image.assert_not_awaited()
+
     async def test_command_sync_upserts_without_deleting_other_commands(self) -> None:
         store = MessageStore(":memory:")
         self.addCleanup(store.close)
@@ -2657,6 +2836,7 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(translate)
             interaction = SimpleNamespace(
                 user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.french,
+                is_guild_integration=Mock(return_value=True),
                 response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
                 followup=SimpleNamespace(send=AsyncMock()),
             )
@@ -2707,6 +2887,7 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
         )
         interaction = SimpleNamespace(
             user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.french,
+            is_guild_integration=Mock(return_value=True),
             response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
         )
@@ -2744,6 +2925,7 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
         )
         interaction = SimpleNamespace(
             user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.german,
+            is_guild_integration=Mock(return_value=True),
             response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
         )
@@ -2777,6 +2959,7 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
         )
         interaction = SimpleNamespace(
             user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.french,
+            is_guild_integration=Mock(return_value=True),
             response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
         )
@@ -2807,6 +2990,7 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
         )
         interaction = SimpleNamespace(
             user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.french,
+            is_guild_integration=Mock(return_value=True),
             response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
         )
@@ -2831,6 +3015,7 @@ class OnDemandTranslationTests(unittest.IsolatedAsyncioTestCase):
         command = tree.get_command("Translate message", type=discord.AppCommandType.message)
         interaction = SimpleNamespace(
             user=SimpleNamespace(id=42), guild_id=1, locale=discord.Locale.american_english,
+            is_guild_integration=Mock(return_value=True),
             response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
         )
